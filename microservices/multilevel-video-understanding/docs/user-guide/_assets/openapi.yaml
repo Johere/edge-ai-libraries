@@ -79,6 +79,312 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /v1/summary/jobs:
+    post:
+      summary: Submit Summary Job
+      description: Same request as POST /v1/summary, run as an async job. Follow it with the Jobs endpoints; the summary response is in the job's result once completed.
+      operationId: createSummaryJob
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SummaryRequest'
+      responses:
+        '202':
+          description: Job accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobSubmitResponse'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Job backend (Redis) unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/jobs:
+    get:
+      summary: List Jobs
+      description: List jobs, newest first.
+      operationId: listJobs
+      parameters:
+        - {name: status, in: query, required: false, schema: {$ref: '#/components/schemas/JobStatus'}}
+        - {name: type, in: query, required: false, schema: {$ref: '#/components/schemas/JobType'}}
+        - {name: limit, in: query, required: false, schema: {type: integer, default: 50, minimum: 1, maximum: 500}}
+        - {name: cursor, in: query, required: false, schema: {type: string}, description: next_cursor of the previous page}
+      responses:
+        '200':
+          description: Jobs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobListResponse'
+
+  /v1/jobs/{job_id}:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      summary: Get Job
+      description: Job status, stage, progress, ETA and (once completed) result.
+      operationId: getJob
+      responses:
+        '200':
+          description: Job
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobInfo'
+        '404':
+          description: Job not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/jobs/{job_id}/events:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      summary: Poll Job Events
+      description: Events after the cursor (chunk captions, macro summaries, stages, logs, terminal event).
+      operationId: pollJobEvents
+      parameters:
+        - {name: cursor, in: query, required: false, schema: {type: string, example: '1797500171695-0'}}
+        - {name: limit, in: query, required: false, schema: {type: integer, default: 100, minimum: 1, maximum: 1000}}
+      responses:
+        '200':
+          description: Events page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobEventsPage'
+
+  /v1/jobs/{job_id}/stream:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      summary: Stream Job Events (SSE)
+      description: The same events as Server-Sent Events. Reconnect with the Last-Event-ID header to continue. Closes after the terminal event.
+      operationId: streamJobEvents
+      parameters:
+        - {name: cursor, in: query, required: false, schema: {type: string}}
+        - {name: Last-Event-ID, in: header, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: text/event-stream of job events
+          content:
+            text/event-stream:
+              schema:
+                type: string
+
+  /v1/jobs/{job_id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      summary: Cancel Job
+      operationId: cancelJob
+      responses:
+        '200':
+          description: Job after the cancel request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobInfo'
+        '409':
+          description: Job already finished
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/jobs/{job_id}/resume:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    post:
+      summary: Resume Job
+      description: Run a failed or cancelled job again, reusing chunk captions of earlier attempts.
+      operationId: resumeJob
+      responses:
+        '200':
+          description: Re-queued job
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobInfo'
+        '409':
+          description: Job is not failed or cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/memory:
+    post:
+      summary: Construct Memory
+      description: Construct the memory of a video as a job, or reuse an existing one (same video content and configuration).
+      operationId: constructMemory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryConstructRequest'
+      responses:
+        '200': {description: Memory already exists, content: {application/json: {schema: {$ref: '#/components/schemas/MemoryConstructResponse'}}}}
+        '202': {description: Construction queued or running, content: {application/json: {schema: {$ref: '#/components/schemas/MemoryConstructResponse'}}}}
+        '400': {description: Bad Request, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '503': {description: Job backend unavailable, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '507': {description: Not enough disk space, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+    get:
+      summary: List Memories
+      operationId: listMemories
+      responses:
+        '200': {description: Memories, content: {application/json: {schema: {type: object, properties: {memories: {type: array, items: {$ref: '#/components/schemas/MemoryInfo'}}}}}}}
+    delete:
+      summary: Delete Memories
+      description: Delete many memories; pinned ones only with include_pinned, memories being built never.
+      operationId: clearMemories
+      parameters:
+        - {name: confirm, in: query, required: true, schema: {type: boolean}}
+        - {name: include_pinned, in: query, required: false, schema: {type: boolean, default: false}}
+        - {name: older_than_days, in: query, required: false, schema: {type: number}}
+        - {name: incomplete_only, in: query, required: false, schema: {type: boolean, default: false}}
+      responses:
+        '200': {description: Deleted, content: {application/json: {schema: {type: object, properties: {deleted: {type: array, items: {type: string}}, freed_bytes: {type: integer}, skipped: {type: array, items: {type: string}}}}}}}
+        '400': {description: confirm=true missing, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+
+  /v1/memory/export:
+    get:
+      summary: Export Memories
+      description: Complete memories as a zip, one folder per memory (manifest.json, state.json, captions.jsonl).
+      operationId: exportMemories
+      parameters:
+        - {name: ids, in: query, required: true, schema: {type: array, items: {type: string}}, style: form, explode: true}
+      responses:
+        '200': {description: Zip archive, content: {application/zip: {schema: {type: string, format: binary}}}}
+        '404': {description: Unknown or incomplete memory, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+
+  /v1/memory/import:
+    post:
+      summary: Import Memory
+      description: Register a memory built elsewhere (the format of GET /v1/memory/{memory_id}/state). The state is checked, not repaired.
+      operationId: importMemory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryImportRequest'
+      responses:
+        '201': {description: Memory registered, content: {application/json: {schema: {$ref: '#/components/schemas/MemoryConstructResponse'}}}}
+        '400': {description: Invalid state (problems listed), content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '409': {description: Memory exists (pass overwrite), content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '413': {description: Above MEMORY_IMPORT_MAX_MB, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+
+  /v1/memory/{memory_id}:
+    parameters:
+      - $ref: '#/components/parameters/MemoryId'
+    get:
+      summary: Get Memory
+      operationId: getMemory
+      responses:
+        '200': {description: Memory metadata, content: {application/json: {schema: {$ref: '#/components/schemas/MemoryInfo'}}}}
+        '404': {description: Not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+    patch:
+      summary: Pin Memory
+      operationId: patchMemory
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, properties: {pinned: {type: boolean}}, required: [pinned]}
+      responses:
+        '200': {description: Memory metadata, content: {application/json: {schema: {$ref: '#/components/schemas/MemoryInfo'}}}}
+    delete:
+      summary: Delete Memory
+      operationId: deleteMemory
+      parameters:
+        - {name: force, in: query, required: false, schema: {type: boolean, default: false}}
+      responses:
+        '204': {description: Deleted}
+        '409': {description: Being built, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+
+  /v1/memory/{memory_id}/captions:
+    parameters:
+      - $ref: '#/components/parameters/MemoryId'
+    get:
+      summary: Memory Captions
+      description: Chunk captions, also while the memory is being built.
+      operationId: getMemoryCaptions
+      parameters:
+        - {name: since, in: query, required: false, schema: {type: integer, default: -1}}
+        - {name: limit, in: query, required: false, schema: {type: integer, default: 200}}
+      responses:
+        '200': {description: Captions page, content: {application/json: {schema: {type: object, properties: {captions: {type: array, items: {type: object}}, next_since: {type: integer, nullable: true}, complete: {type: boolean}}}}}}
+
+  /v1/memory/{memory_id}/state:
+    parameters:
+      - $ref: '#/components/parameters/MemoryId'
+    get:
+      summary: Memory State
+      description: Scenes, entities, events, relations and overview of a complete memory.
+      operationId: getMemoryState
+      responses:
+        '200': {description: Memory, content: {application/json: {schema: {type: object}}}}
+        '409': {description: Not complete yet, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+
+  /v1/memory/{memory_id}/index:
+    get:
+      summary: Memory Query Index
+      description: The query index of a memory (units, events, entities, scenes, captions); clients choose clips and build the answer prompt from it.
+      operationId: getMemoryIndex
+      parameters:
+        - {name: memory_id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Query index, content: {application/json: {schema: {type: object}}}}
+        '404': {description: Not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '409': {description: Memory not ready, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+
+  /v1/memory/{memory_id}/units:
+    parameters:
+      - $ref: '#/components/parameters/MemoryId'
+    get:
+      summary: Memory Units
+      description: 20 s units with the text and frame times a client embeds for retrieval.
+      operationId: getMemoryUnits
+      responses:
+        '200': {description: Units, content: {application/json: {schema: {type: object}}}}
+
+  /v1/memory/{memory_id}/query/contract:
+    parameters:
+      - $ref: '#/components/parameters/MemoryId'
+    post:
+      summary: Query Contract
+      description: Evidence contract of a question, the texts to embed and the operators it implies (one LLM call).
+      operationId: queryContract
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/QuestionRequest'}}}}
+      responses:
+        '200': {description: Contract, content: {application/json: {schema: {type: object}}}}
+
+  /v1/memory/{memory_id}/query/graph-ops:
+    parameters:
+      - $ref: '#/components/parameters/MemoryId'
+    post:
+      summary: Evaluate Graph Operators
+      description: Typed graph operators (time_window, entity, ocr, occurrence, stretch, order, intersect) evaluated on the memory graph.
+      operationId: queryGraphOps
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {ops: {type: array, items: {type: object}}}}}}}
+      responses:
+        '200': {description: Units per operator, content: {application/json: {schema: {type: object}}}}
+
   /v1/tasks:
     get:
       summary: List Tasks
@@ -214,6 +520,21 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
 
 components:
+  parameters:
+    MemoryId:
+      name: memory_id
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9_-]{1,48}-[0-9a-f]{16}-[0-9a-f]{8}$'
+    JobId:
+      name: job_id
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{32}$'
   schemas:
     # --- Health API Schemas ---
     HealthResponse:
@@ -283,6 +604,12 @@ components:
             - pelt
             - uniform
           default: pelt
+        chunk_duration:
+          type: number
+          description: Uniform chunking only, seconds per chunk. Default from UNIFORM_CHUNK_CONFIG.
+        min_avg_duration:
+          type: number
+          description: Pelt chunking only (same for initial_pen, max_iteration, max_frame_size, sample_fps, max_avg_duration, min_chunk_duration). Defaults from PELT_CHUNK_CONFIG.
 
     SummaryRequest:
       type: object
@@ -485,3 +812,139 @@ components:
         error_message:
           type: string
           example: "Summarization failed!"
+
+    JobStatus:
+      type: string
+      enum: [queued, running, completed, failed, cancelled]
+
+    JobType:
+      type: string
+      enum: [summary, memory_construct]
+
+    JobProgress:
+      type: object
+      properties:
+        captions_done: {type: integer}
+        captions_total: {type: integer}
+        phase_pct: {type: number}
+        overall_pct: {type: number}
+
+    JobInfo:
+      type: object
+      properties:
+        job_id: {type: string}
+        type: {$ref: '#/components/schemas/JobType'}
+        status: {$ref: '#/components/schemas/JobStatus'}
+        stage: {type: string, nullable: true, example: caption}
+        progress: {$ref: '#/components/schemas/JobProgress'}
+        eta_s: {type: number, nullable: true}
+        error: {type: string, nullable: true}
+        attempt: {type: integer}
+        memory_id: {type: string, nullable: true}
+        result:
+          type: object
+          nullable: true
+          description: For summary jobs, the SummaryResponse.
+        created_at: {type: number}
+        updated_at: {type: number}
+        started_at: {type: number, nullable: true}
+        finished_at: {type: number, nullable: true}
+
+    JobSubmitResponse:
+      type: object
+      properties:
+        job_id: {type: string}
+        type: {$ref: '#/components/schemas/JobType'}
+        status: {$ref: '#/components/schemas/JobStatus'}
+
+    JobListResponse:
+      type: object
+      properties:
+        jobs:
+          type: array
+          items: {$ref: '#/components/schemas/JobInfo'}
+        next_cursor: {type: string, nullable: true}
+
+    JobEvent:
+      type: object
+      properties:
+        id: {type: string, example: '1797500171695-0'}
+        ts: {type: number}
+        type:
+          type: string
+          enum: [stage_started, stage_finished, chunk_caption, macro_summary, phase_progress, log, retry, error, completed, cancelled]
+        data: {type: object}
+
+    JobEventsPage:
+      type: object
+      properties:
+        events:
+          type: array
+          items: {$ref: '#/components/schemas/JobEvent'}
+        next_cursor: {type: string, nullable: true}
+        finished: {type: boolean}
+
+    MemoryConstructRequest:
+      type: object
+      properties:
+        video: {type: string, description: 'Video path or URL; "none" with video_subtitles for a text-only memory'}
+        video_subtitles:
+          type: object
+          nullable: true
+          description: 'Text-only memory (video "none"): SubRip subtitles as {path|url|text|b64gzip}, cut into chunk_duration windows'
+          additionalProperties: {type: string}
+        profile: {type: string, default: "1.0.0"}
+        force_rebuild: {type: boolean, default: false}
+        processor_kwargs:
+          type: object
+          description: Chunking only (chunking_method, chunk_duration, process_fps, pelt parameters); chunk_duration only for a text-only memory.
+      required: [video]
+
+    MemoryImportRequest:
+      type: object
+      properties:
+        name: {type: string, pattern: '^[A-Za-z0-9_-]{1,48}$'}
+        video: {type: string, nullable: true, description: Without a video the memory is text-only}
+        profile: {type: string, default: "1.0.0"}
+        state: {type: object, description: '{duration, overview, chapters, scenes, entities, events, relations}'}
+        overwrite: {type: boolean, default: false}
+      required: [name, state]
+
+    MemoryConstructResponse:
+      type: object
+      properties:
+        status: {type: string, enum: [ready, queued, running]}
+        memory_id: {type: string, nullable: true}
+        job_id: {type: string, nullable: true}
+        overview: {type: string, nullable: true, description: Overall description of the video (when ready)}
+
+    MemoryInfo:
+      type: object
+      properties:
+        memory_id: {type: string}
+        video: {type: string}
+        video_name: {type: string}
+        video_hash: {type: string}
+        overview: {type: string, nullable: true}
+        video_duration: {type: number}
+        profile: {type: string}
+        chunking: {type: object}
+        models: {type: object}
+        complete: {type: boolean}
+        pinned: {type: boolean}
+        stages: {type: object}
+        bundle: {type: object}
+        usage: {type: object, nullable: true}
+        size_bytes: {type: integer, nullable: true}
+        job_id: {type: string, nullable: true}
+        created_at: {type: number}
+        completed_at: {type: number, nullable: true}
+        last_access: {type: number}
+
+    QuestionRequest:
+      type: object
+      properties:
+        question: {type: string}
+        options: {type: array, items: {type: string}, nullable: true}
+      required: [question]
+

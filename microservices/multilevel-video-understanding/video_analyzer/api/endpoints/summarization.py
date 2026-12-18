@@ -3,7 +3,7 @@
 
 import traceback
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from video_analyzer.schemas.summarization import (
     ErrorResponse,
@@ -13,11 +13,62 @@ from video_analyzer.schemas.summarization import (
 )
 from video_analyzer.schemas.state import SummarizationStatus
 from video_analyzer.core.summarizer import ModelConfig, VideoSummarizer
+from video_analyzer.api.deps import get_job_backend
+from video_analyzer.jobs.backend import JobBackend
+from video_analyzer.jobs.schemas import JobSubmitResponse, JobType
 from video_analyzer.utils.logger import logger
 from video_analyzer.utils.file_utils import validate_video_path, download_to_temp
 
 router = APIRouter()
 model_cfg = ModelConfig()
+
+
+def _validate_request(request: SummarizationRequest) -> str:
+    """
+    Validate method, task and video input of a summarization request.
+
+    Returns:
+        The validated video path, or "none" in caption-only mode
+    """
+    video_subtitles = request.video_subtitles
+    method = request.method
+    task = request.task
+
+    # Validate summarization method
+    available_methods = SummarizerParamsManager.list_supported_summarization_methods()
+    if method not in available_methods:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ErrorResponse(
+                error_message=f"Summarization failed!",
+                details=f"Unsupported summarization method: {method}, choices: {available_methods}"
+            ).model_dump()
+        )
+    available_tasks = SummarizerParamsManager.list_supported_summarization_tasks()
+    if task not in available_tasks:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ErrorResponse(
+                error_message=f"Summarization failed!",
+                details=f"Unsupported summarization task: {task}, choices: {available_tasks}"
+            ).model_dump()
+        )
+
+    # Handle caption-only mode: allow video="none" when subtitles are provided
+    if not request.video or str(request.video).lower() == "none":
+        if not video_subtitles:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=ErrorResponse(
+                    error_message="Summarization failed!",
+                    details="Either video or video_subtitles must be provided"
+                ).model_dump()
+            )
+        # Caption-only mode
+        logger.info("Caption-only mode: no video file provided, using subtitles only")
+        return "none"
+    return validate_video_path(request.video)
+
 
 @router.post(
     "/summary",
@@ -52,42 +103,9 @@ async def summarize_video(
         method = request.method
         task = request.task
 
-        # Validate summarization method
-        available_methods = SummarizerParamsManager.list_supported_summarization_methods()
-        if method not in available_methods:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=ErrorResponse(
-                    error_message=f"Summarization failed!",
-                    details=f"Unsupported summarization method: {method}, choices: {available_methods}"
-                ).model_dump()
-            )
-        available_tasks = SummarizerParamsManager.list_supported_summarization_tasks()
-        if task not in available_tasks:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=ErrorResponse(
-                    error_message=f"Summarization failed!",
-                    details=f"Unsupported summarization task: {task}, choices: {available_tasks}"
-                ).model_dump()
-            )
-
-        # Handle caption-only mode: allow video="none" when subtitles are provided
-        if not request.video or str(request.video).lower() == "none":
-            if not video_subtitles:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=ErrorResponse(
-                        error_message="Summarization failed!",
-                        details="Either video or video_subtitles must be provided"
-                    ).model_dump()
-                )
-            # Caption-only mode
-            logger.info("Caption-only mode: no video file provided, using subtitles only")
-            video_path = "none"
-        else:
-            # Normal video mode: validate and download video file
-            video_path = validate_video_path(request.video)
+        video_path = _validate_request(request)
+        if video_path != "none":
+            # Normal video mode: download remote video file
             temp_video_path = download_to_temp(video_path)
             if temp_video_path:
                 video_path = temp_video_path
@@ -162,3 +180,32 @@ async def summarize_video(
                 os.unlink(temp_video_path)
             except OSError:
                 pass
+
+@router.post(
+    "/summary/jobs",
+    response_model=JobSubmitResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        status.HTTP_400_BAD_REQUEST: {"model": ErrorResponse},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"model": ErrorResponse},
+    },
+    tags=["Summarization API"],
+    summary="Submit a summarization as an async job"
+)
+async def submit_summary_job(
+    request: SummarizationRequest,
+    backend: JobBackend = Depends(get_job_backend),
+) -> JobSubmitResponse:
+    """
+    Same request as `POST /summary`, but returns at once with a job id.
+
+    Follow the job with `GET /jobs/{job_id}` (progress), `GET /jobs/{job_id}/events` or
+    `GET /jobs/{job_id}/stream` (chunk captions and macro summaries as they are produced).
+    The final response of `POST /summary` is in the job's `result` once it completed.
+    """
+    video_path = _validate_request(request)
+    job_request = request.model_dump(mode="json")
+    job_request["video"] = video_path
+    info = await backend.submit(JobType.SUMMARY, job_request)
+    logger.info("Submitted summary job %s", info.job_id)
+    return JobSubmitResponse(job_id=info.job_id, type=info.type, status=info.status)

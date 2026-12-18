@@ -8,7 +8,7 @@ import asyncio
 import threading
 import traceback
 import uuid
-from typing import Dict, List, Tuple, Optional, Any
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 from PIL import Image
 from fastapi import HTTPException, status
 
@@ -49,6 +49,15 @@ class VideoSummarizer:
         chunking_method: Optional[str] = settings.DEFAULT_VIDEO_CHUNKING_METHOD,
         process_fps: Optional[float] = settings.DEFAULT_PROCESS_FPS,
         task: Optional[str] = TASKNAME.SUMMARY.value,
+        chunk_duration: Optional[float] = None,
+        initial_pen: Optional[float] = None,
+        max_iteration: Optional[int] = None,
+        max_frame_size: Optional[int] = None,
+        sample_fps: Optional[int] = None,
+        min_avg_duration: Optional[float] = None,
+        max_avg_duration: Optional[float] = None,
+        min_chunk_duration: Optional[float] = None,
+        on_event: Optional[Callable[[str, Dict[str, Any]], Awaitable[None]]] = None,
         **kwargs,
     ):
         """
@@ -73,6 +82,12 @@ class VideoSummarizer:
             level_sizes: chunk group size for each level, -1 means using single group at the level.
             chunking_method: video chunking algorithm, choices: [pelt, uniform]
             process_fps: Extract frames at process_fps for input video
+            chunk_duration: uniform chunking only, seconds per chunk (default: UNIFORM_CHUNK_CONFIG)
+            initial_pen, max_iteration, max_frame_size, sample_fps, min_avg_duration, max_avg_duration,
+            min_chunk_duration: pelt chunking only, same meaning as in video_chunking.PeltChunking
+                             (defaults: PELT_CHUNK_CONFIG)
+            on_event: optional async callback(event_type, data), called as chunks get their descriptions
+                      ("stage_started", "stage_finished", "chunk_caption", "macro_summary")
         """
         self.video_path = video_path
         self.subtitles = None
@@ -105,6 +120,25 @@ class VideoSummarizer:
         # Parse processor_kwargs from user's request
         self.chunking_method = chunking_method
         self.process_fps = process_fps
+        self.on_event = on_event
+        self._prefilled_ids: Set[int] = set()
+
+        # Chunking parameters of this request; unset ones fall back to settings. These are copies:
+        # the shared settings are never modified, so concurrent summarizers cannot affect each other.
+        if chunk_duration is not None and (not isinstance(chunk_duration, (int, float)) or chunk_duration <= 0):
+            raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=ErrorResponse(
+                        error_message=f"Summarization failed!",
+                        details=f"Invalid chunk_duration is specified: ({chunk_duration})"
+                    ).model_dump()
+                )
+        self.uniform_config = settings.UNIFORM_CHUNK_CONFIG.model_copy(
+            update=_not_none(chunk_duration=chunk_duration))
+        self.pelt_config = settings.PELT_CHUNK_CONFIG.model_copy(
+            update=_not_none(initial_pen=initial_pen, max_iteration=max_iteration, max_frame_size=max_frame_size,
+                             sample_fps=sample_fps, min_avg_duration=min_avg_duration,
+                             max_avg_duration=max_avg_duration, min_chunk_duration=min_chunk_duration))
 
         # Parse subtitles (if has)
         if video_subtitles is not None:
@@ -191,7 +225,7 @@ class VideoSummarizer:
             
         if level_sizes[0] == -1:
             # Reset chunk duration to cover the full video
-            settings.UNIFORM_CHUNK_CONFIG.chunk_duration = self.length + 1
+            self.uniform_config.chunk_duration = self.length + 1
             self.chunking_method = UniformChunking.METHOD_NAME
             
         self.chunk_dict: Dict[Tuple[int, int], ChunkMeta] = {}
@@ -212,17 +246,17 @@ class VideoSummarizer:
         if not self.caption_only:
             if self.chunking_method == PeltChunking.METHOD_NAME:
                 logger.debug(f"Average duration for video chunks: "
-                             f"[{settings.PELT_CHUNK_CONFIG.min_avg_duration}, {settings.PELT_CHUNK_CONFIG.max_avg_duration}], "
-                             f"Minimum duration for each chunk: {settings.PELT_CHUNK_CONFIG.min_chunk_duration}")
-                if settings.PELT_CHUNK_CONFIG.sample_fps < 0:
+                             f"[{self.pelt_config.min_avg_duration}, {self.pelt_config.max_avg_duration}], "
+                             f"Minimum duration for each chunk: {self.pelt_config.min_chunk_duration}")
+                if self.pelt_config.sample_fps < 0:
                     # -1: use video's original fps
-                    settings.PELT_CHUNK_CONFIG.sample_fps = self.origin_fps
-                logger.debug(f"Video chunk sample FPS: {settings.PELT_CHUNK_CONFIG.sample_fps}")
-                self.video_chunker = PeltChunking(**(settings.PELT_CHUNK_CONFIG.model_dump()))
+                    self.pelt_config.sample_fps = self.origin_fps
+                logger.debug(f"Video chunk sample FPS: {self.pelt_config.sample_fps}")
+                self.video_chunker = PeltChunking(**(self.pelt_config.model_dump()))
 
             elif self.chunking_method == UniformChunking.METHOD_NAME:
-                logger.debug(f"Video chunk duration: {settings.UNIFORM_CHUNK_CONFIG.chunk_duration}")
-                self.video_chunker = UniformChunking(**(settings.UNIFORM_CHUNK_CONFIG.model_dump()))
+                logger.debug(f"Video chunk duration: {self.uniform_config.chunk_duration}")
+                self.video_chunker = UniformChunking(**(self.uniform_config.model_dump()))
 
             else:
                 raise HTTPException(
@@ -284,17 +318,19 @@ class VideoSummarizer:
             chunk_level0_fps = 1.0
         else:
             # Normal video mode: use video chunker
-            listMicroChunk = self.video_chunker.chunk(video_input=self.video_path)
-            for i, micro_chunk in enumerate(listMicroChunk):
+            listMicroChunk = []
+            for i, micro_chunk in enumerate(self.video_chunker.chunk(video_input=self.video_path)):
                 # for sanity
                 if micro_chunk.time_end > self.length:
                     logger.warning(f"The end time of chunk-{i} exceeds the length of video, "
                                         f"cut end_time to: {self.length}")
                     micro_chunk.time_end = self.length
                     if micro_chunk.time_st >= micro_chunk.time_end:
+                        # only trailing chunks can start past the end, so the ids stay contiguous
                         logger.warning(f"Invalid chunk at chunk-{i}: start_time = {micro_chunk.time_st}, "
                                             f"end_time = {micro_chunk.time_end}, drop it.")
                         continue
+                listMicroChunk.append(micro_chunk)
                 self.chunk_dict[(micro_chunk.level, micro_chunk.id)] = micro_chunk
             chunk_level0_fps = listMicroChunk[0].fps if listMicroChunk else 1.0
 
@@ -345,6 +381,79 @@ class VideoSummarizer:
             self.rootLevel = 0
         logger.debug("Chunking complete")
     
+    @property
+    def chunking_params(self) -> Dict[str, Any]:
+        """The chunking parameters actually used for this video."""
+        if self.caption_only:
+            return {"chunking_method": "subtitles"}
+        cfg = self.pelt_config if self.chunking_method == PeltChunking.METHOD_NAME else self.uniform_config
+        return {"chunking_method": self.chunking_method, "process_fps": self.process_fps, **cfg.model_dump()}
+
+    def apply_prefilled_captions(self, captions: Dict[int, Dict[str, Any]], tolerance_s: float = 0.5) -> int:
+        """
+        Reuse micro chunk captions from an earlier, interrupted run.
+
+        Args:
+            captions: chunk id -> {"start": float, "end": float, "text": str}
+            tolerance_s: a caption is reused only if its time span matches the chunk's within this tolerance
+
+        Returns:
+            Number of level-0 chunks filled; these are not sent to the VLM again.
+        """
+        filled = 0
+        for chunk in self.chunklist_dict.get(0, []):
+            cap = captions.get(chunk.id)
+            if not cap or not cap.get("text") or str(cap["text"]).startswith("Error"):
+                continue
+            if abs(cap["start"] - chunk.time_st) > tolerance_s or abs(cap["end"] - chunk.time_end) > tolerance_s:
+                continue
+            chunk.desc = cap["text"]
+            self._prefilled_ids.add(chunk.id)
+            filled += 1
+        return filled
+
+    async def _emit(self, event_type: str, data: Dict[str, Any]) -> None:
+        if self.on_event is None:
+            return
+        try:
+            await self.on_event(event_type, data)
+        except Exception as e:
+            logger.warning(f"Event callback failed for {event_type}: {e}")
+
+    async def _caption_micro_chunk(self, chunk: MicroChunkMeta) -> None:
+        await self.summarize_micro_chunk(chunk)
+        await self._emit("chunk_caption", {"chunk_id": chunk.id, "start": chunk.time_st,
+                                           "end": chunk.time_end, "text": chunk.desc})
+
+    async def _summarize_macro(self, chunk: MacroChunkMeta) -> None:
+        await self.summarize_macro_chunk(chunk)
+        await self._emit("macro_summary", {"level": chunk.level, "chunk_id": chunk.id, "start": chunk.time_st,
+                                           "end": chunk.time_end, "text": chunk.desc,
+                                           "is_global": chunk.level == self.rootLevel})
+
+    async def caption_micro_chunks(self) -> None:
+        """Describe every level-0 chunk with the VLM (the first stage of `summarize`).
+        Used alone by memory construction, which needs only the chunk captions."""
+        chunk_list = self.chunklist_dict[0]
+        await self._emit("stage_started", {"stage": "caption", "total": len(chunk_list),
+                                           "prefilled": len(self._prefilled_ids)})
+        # Chunks with a caption reused from an interrupted run are skipped
+        pending_chunks = [chunk for chunk in chunk_list if chunk.id not in self._prefilled_ids]
+        if self.use_concurrent and not self.use_t_minus_1_for_vlm:
+            logger.debug("[Micro level-0] Using concurrent processing")
+
+            # Create a coroutine object for each piece of data
+            async_tasks = [self._caption_micro_chunk(chunk) for chunk in pending_chunks]
+
+            # TODO: pipeline style with LLM?
+            # Execute in parallel and wait for all to complete
+            await asyncio.gather(*async_tasks, return_exceptions=False)
+        else:
+            logger.debug("[Micro level-0] Using sequential processing")
+            for chunk in pending_chunks:
+                await self._caption_micro_chunk(chunk)
+        await self._emit("stage_finished", {"stage": "caption"})
+
     async def summarize(self) -> Tuple[str, Dict[str, str]]:
         """
         Summarize the entire video.
@@ -368,7 +477,11 @@ class VideoSummarizer:
                             details="Specify total levels = 1, but got several chunks in level-0, this is not allowed!"
                         ).model_dump()
                     )
-                await self.summarize_micro_chunk(self.chunklist_dict[0][0])
+                await self._emit("stage_started", {"stage": "caption", "total": 1,
+                                                   "prefilled": len(self._prefilled_ids)})
+                if 0 not in self._prefilled_ids:
+                    await self._caption_micro_chunk(self.chunklist_dict[0][0])
+                await self._emit("stage_finished", {"stage": "caption"})
                 logger.debug("Return summarization with single level and single inference!!")
 
                 single_summary = self.chunklist_dict[0][0].desc
@@ -403,38 +516,32 @@ class VideoSummarizer:
             
             # Process micro chunks (level 0)
             logger.debug("Processing level 0 (micro chunks)")
-            chunk_list = self.chunklist_dict[0]
-            if self.use_concurrent and not self.use_t_minus_1_for_vlm:
-                logger.debug("[Micro level-0] Using concurrent processing")
-                
-                # Create a coroutine object for each piece of data
-                async_tasks = [self.summarize_micro_chunk(chunk) for chunk in chunk_list]
-
-                # TODO: pipeline style with LLM?
-                # Execute in parallel and wait for all to complete
-                await asyncio.gather(*async_tasks, return_exceptions=False)
-            else:
-                logger.debug("[Micro level-0] Using sequential processing")
-                for chunk in chunk_list:
-                    await self.summarize_micro_chunk(chunk)
+            await self.caption_micro_chunks()
 
             # Process macro chunks (level > 0)
+            if self.rootLevel > 1:
+                await self._emit("stage_started", {"stage": "macro", "total": sum(
+                    len(self.chunklist_dict[level]) for level in range(1, self.rootLevel))})
             for level in range(1, self.rootLevel):
                 logger.debug(f"Processing level {level} (macro chunks)")
                 chunk_list = self.chunklist_dict[level]
 
                 if self.use_concurrent and not self.use_t_minus_1_for_llm:
                     logger.debug("[Macro level-{level}] Using concurrent processing")
-                    async_tasks = [self.summarize_macro_chunk(chunk) for chunk in chunk_list]
+                    async_tasks = [self._summarize_macro(chunk) for chunk in chunk_list]
                     await asyncio.gather(*async_tasks, return_exceptions=False)
                 else:
                     logger.debug(f"[Macro level-{level}] Using sequential processing")
                     for chunk in chunk_list:
-                        await self.summarize_macro_chunk(chunk)
+                        await self._summarize_macro(chunk)
+            if self.rootLevel > 1:
+                await self._emit("stage_finished", {"stage": "macro"})
 
             # Process root chunks (top level)
             logger.debug(f"Processing level {self.rootLevel} (top level)")
-            await self.summarize_macro_chunk(self.rootChunk)
+            await self._emit("stage_started", {"stage": "global", "total": 1})
+            await self._summarize_macro(self.rootChunk)
+            await self._emit("stage_finished", {"stage": "global"})
 
             # Get the final summary of this video
             summary = self.rootChunk.desc
@@ -665,17 +772,14 @@ class VideoSummarizer:
             else:
                 frame_idx = [frame_idx[0], frame_idx[-1]]
 
-        # Use lock to prevent concurrent access to video reader
-        with self.vr_lock:
-            try:
-                raw_frames = self.vr.get_batch(frame_idx).asnumpy()
-                raw_images = [Image.fromarray(v.astype('uint8')) for v in raw_frames]
-                frames = [img.resize((settings.VIDEO_FRAME_WIDTH, settings.VIDEO_FRAME_HEIGHT)) for img in raw_images]
-                logger.debug(f"Successfully extracted {len(frames)} frames for chunk {chunk.id}")
-            except Exception as e:
-                logger.error(f"Failed to extract frames for chunk {chunk.id}: {e}")
-                # Return empty list in case of error
-                return []
+        # Decode in a worker thread so the event loop (and the API sharing it) is not blocked
+        try:
+            frames = await asyncio.to_thread(self._read_frames, frame_idx)
+            logger.debug(f"Successfully extracted {len(frames)} frames for chunk {chunk.id}")
+        except Exception as e:
+            logger.error(f"Failed to extract frames for chunk {chunk.id}: {e}")
+            # Return empty list in case of error
+            return []
 
         # # Debug: save sampled frames to disk
         # try:
@@ -690,6 +794,13 @@ class VideoSummarizer:
 
         return frames
     
+    def _read_frames(self, frame_idx: List[int]) -> List[Image.Image]:
+        # Use lock to prevent concurrent access to video reader
+        with self.vr_lock:
+            raw_frames = self.vr.get_batch(frame_idx).asnumpy()
+        raw_images = [Image.fromarray(v.astype('uint8')) for v in raw_frames]
+        return [img.resize((settings.VIDEO_FRAME_WIDTH, settings.VIDEO_FRAME_HEIGHT)) for img in raw_images]
+
     async def _get_subtitle(self, chunk: ChunkMeta) -> str | None:
         if self.subtitles is None:
             return None
@@ -740,6 +851,10 @@ class VideoSummarizer:
             ) + '\n' + prompt
 
         return prompt
+
+def _not_none(**kwargs: Any) -> Dict[str, Any]:
+    return {k: v for k, v in kwargs.items() if v is not None}
+
 
 class ModelConfig:
     """Model configuration class, ensures information is printed only once"""

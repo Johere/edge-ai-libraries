@@ -69,6 +69,21 @@ Microservice:
 - `MAX_CONCURRENT_REQUESTS`: max concurrent inference requests (default `4`).
 - `VIDEO_SUMMARY_CACHE_HOST`: host directory for the runtime prompt-registry cache. Must exist as a user-owned directory before `docker compose up` (the script creates it for you).
 
+Async jobs (`POST /v1/summary/jobs` and the Jobs API) use the bundled `redis` container:
+
+- `SERVICE_ROLE`: `all` (default) runs the job worker inside the microservice container; `api` serves the API only, for deployments with separate worker containers (see the commented `multilevel-video-understanding-worker` service in `docker/compose.yaml`; a worker runs `python -m video_analyzer.jobs.worker`).
+- `REDIS_URL`: Redis used for job state and the job queue (default `redis://redis:6379/0` in compose).
+- `JOB_MAX_CONCURRENT`: jobs one worker runs at the same time (default `2`). Each job still respects `MAX_CONCURRENT_REQUESTS` for its model calls.
+- Optional: `JOB_TIMEOUT_S` (max run time of one job attempt, default 6 h), `JOB_EVENT_TTL_S` (how long finished jobs and their events are kept, default 7 days), `JOB_LOG_EVENT_LEVEL` (min level of logs sent to clients as job events, default `INFO`).
+
+If Redis is unreachable at startup the service still runs; only the async job endpoints return `503`.
+
+Long-video memories (`POST /v1/memory`, see the [API Reference](./api-reference.md)) are stored under the cache directory (`VIDEO_SUMMARY_CACHE_HOST`) and use the same job worker:
+
+- `MEMORY_AUTO_CLEANUP`: periodically delete memories (default `false`: nothing is deleted automatically). With it on, `MEMORY_RETAIN_MAX_DAYS` (not accessed for N days) and `MEMORY_RETAIN_MAX_COUNT` (keep the N most recently used) apply; `0` disables a rule. Pinned memories are always kept.
+- `MEMORY_MIN_FREE_GB`: new constructions are refused below this free disk space (default `1`).
+- `MEMORY_IMPORT_MAX_MB`: size limit of a memory registered with `POST /v1/memory/import` (default `20`).
+
 ## Step 2. Prepare the microservice image
 
 Provide the `multilevel-video-understanding` image in one of two ways:
@@ -221,6 +236,47 @@ Response example:
 
 This API endpoint returns a video summary, job ID, and other details once the summarization is done.
 
+### Run a summarization as an async job
+
+For long videos, submit the same request to `/v1/summary/jobs`. It returns a job id at once; chunk captions are available while the job runs:
+
+```bash
+JOB=$(curl -s http://localhost:8192/v1/summary/jobs -H "Content-Type: application/json" -d '{
+    "video": "https://videos.pexels.com/video-files/5992517/5992517-hd_1920_1080_30fps.mp4",
+    "processor_kwargs": {"chunking_method": "uniform", "chunk_duration": 30}
+}' | python3 -c "import sys, json; print(json.load(sys.stdin)['job_id'])")
+
+curl -s http://localhost:8192/v1/jobs/$JOB            # status, stage, progress, ETA; result when completed
+curl -s http://localhost:8192/v1/jobs/$JOB/events     # captions so far; poll again with ?cursor=<next_cursor>
+curl -N http://localhost:8192/v1/jobs/$JOB/stream     # or receive events as Server-Sent Events
+```
+
+`examples/summary_client.py` is a complete client (polling or SSE, cancel, resume). See the Jobs API in the [API Reference](./api-reference.md).
+
+### Build the memory of a long video
+
+A memory describes a video once (chapters, scenes, people and objects, events) and is reused for any number of questions. The video path must be under `VIDEO_ALLOWED_PATHS`:
+
+```bash
+curl -s http://localhost:8192/v1/memory -H "Content-Type: application/json" -d '{"video": "/app/videos/match.mp4"}'
+# -> {"status": "queued", "memory_id": "match-3fa2c9d1e07b4a55-a1b2c3d4", "job_id": "..."}; follow the job as above
+```
+
+Questions are answered with the Memory Query API; `examples/memory_mcqa_client.py` is a complete client. See the Memory APIs in the [API Reference](./api-reference.md).
+
+### View memories in the dashboard
+
+The service serves a video memory dashboard at `http://<host>:8192/dashboard/`: the memories of the service, the timeline graph of one memory (chapters, scenes, events, people / places / objects and how they connect; click any node for its full description), the memory as text pages (index, one page per scene and per entity, the chunk captions), the memory APIs with how a question you type is indexed step by step (units, contract, operators, selected clips; anchors and evidence highlighted on the graph; no answer is generated), and a zip download of the memories you select. It has no login, like the rest of the API; set `DASHBOARD_ENABLED=false` to turn it off.
+
+To look at video memories that were built elsewhere, for example memories downloaded from another dashboard, import them with the helper script. It takes downloaded zips, directories of memories, or memory state files:
+
+```bash
+python3 scripts/helpers/import_memories.py memories-3.zip --server http://localhost:8192
+# memories of videos the service can read: add --video-dir <directory of <name>.mp4, as the service sees it>
+```
+
+Imported memories show up in the dashboard and can be queried like the others (with frames only when their video is given).
+
 ## API Documentation
 
 When running the service, you can access the Swagger UI documentation at:
@@ -279,6 +335,13 @@ http://localhost:8192/docs
 
    ```bash
    DEBUG=True poetry run uvicorn video_analyzer.main:app --host 0.0.0.0 --port ${SERVICE_PORT} --reload
+   ```
+
+   For async jobs, also run a Redis and point the service at it (the job worker runs inside the service by default):
+
+   ```bash
+   docker run -d --name mvu-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+   export REDIS_URL=redis://127.0.0.1:6379/0
    ```
 
 <!-- ## Troubleshooting -->

@@ -206,6 +206,10 @@ class VLM(LLM):
         Returns:
             List of messages in Qwen format
         """
+        # Qwen-VL video processors reject a 1-frame video (temporal patch size 2), e.g. a sub-second last chunk
+        if len(frames) == 1:
+            frames = frames * 2
+
         # Convert frames to base64 encoded JPEG images
         frames_b64 = []
         for frame in frames:
