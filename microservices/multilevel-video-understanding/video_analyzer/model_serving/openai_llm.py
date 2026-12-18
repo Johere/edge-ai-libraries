@@ -152,7 +152,9 @@ class LLM:
                 return content
 
             except Exception as e:
-                logger.warning("API call failed (attempt %s)", retry_count + 1)
+                # type and HTTP status only: the error body can echo the request (frames)
+                logger.warning("API call failed (attempt %s): %s %s", retry_count + 1,
+                               type(e).__name__, getattr(e, "status_code", ""))
                 retry_count += 1
                 if retry_count >= self.max_retries:
                     error_msg = "Error: API call failed after configured retries."
@@ -200,8 +202,9 @@ class LLM:
                 logger.debug("Successfully received async response from remote LLM")
                 return content
 
-            except Exception:
-                logger.warning("Async API call failed (attempt %s)", retry_count + 1)
+            except Exception as e:
+                logger.warning("Async API call failed (attempt %s): %s %s", retry_count + 1,
+                               type(e).__name__, getattr(e, "status_code", ""))
                 retry_count += 1
                 if retry_count >= self.max_retries:
                     error_msg = "Error: API call failed after configured retries."

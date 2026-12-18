@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
-from typing import List, Literal
+from typing import Dict, List, Literal
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 
@@ -100,5 +100,28 @@ class Settings(BaseSettings):
         default_factory=lambda: os.path.expanduser("~/.cache/.multilevel-video-understanding"),
         env="VIDEO_SUMMARY_CACHE",
     )
+
+    # Async jobs (async summary / memory construction), backed by Redis + arq.
+    # Without a reachable Redis the service still starts; only the job endpoints return 503.
+    SERVICE_ROLE: Literal["api", "worker", "all"] = "all"   # "all": API process also runs the job worker
+    REDIS_URL: str = "redis://localhost:6379/0"
+    JOB_MAX_CONCURRENT: int = 2                     # Jobs one worker runs at the same time
+    JOB_TIMEOUT_S: int = 6 * 3600                   # Max run time of one job attempt
+    JOB_MAX_TRIES: int = 5                          # Attempts before a job interrupted by worker restarts fails
+    JOB_HEARTBEAT_S: int = 15                       # A running job refreshes its heartbeat this often
+    JOB_EVENT_TTL_S: int = 7 * 24 * 3600            # Job record and event stream are kept this long after the job ends
+    JOB_EVENT_MAXLEN: int = 10000                   # Approximate cap of events kept per job
+    JOB_LOG_EVENT_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"   # Min level of logs forwarded as job events
+
+    # Long-video memory (POST /v1/memory). Memories live under VIDEO_SUMMARY_CACHE/memory.
+    MEMORY_AUTO_CLEANUP: bool = False               # Periodically delete memories by the two retain rules below
+    MEMORY_RETAIN_MAX_COUNT: int = 0                # Keep at most N memories (least recently used deleted first); 0 = no limit
+    MEMORY_RETAIN_MAX_DAYS: float = 0               # Delete memories not accessed for N days; 0 = no limit
+    MEMORY_CLEANUP_INTERVAL_H: float = 6            # Cleanup period (also runs after each construction)
+    MEMORY_MIN_FREE_GB: float = 1                   # Refuse new constructions (507) below this free disk space
+    MEMORY_BUILD_LOG: bool = False                  # Keep each build's full prompt/response log in the memory directory
+    MEMORY_STAGE_WEIGHTS: Dict[str, float] = {"caption": 0.6, "phase1": 0.05, "phase2": 0.25, "phase3": 0.1}
+    MEMORY_IMPORT_MAX_MB: float = 20                # Max size of an imported memory state (POST /v1/memory/import)
+    DASHBOARD_ENABLED: bool = True                  # Serve the video memory dashboard at /dashboard/
 
 settings = Settings()

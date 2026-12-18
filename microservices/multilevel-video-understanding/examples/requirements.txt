@@ -1,0 +1,11 @@
+# Reference clients (examples/*.py). The service itself does not need any of these.
+requests
+Pillow
+numpy
+opencv-python
+# memory_mcqa_client.py --embedder cosmos (GPU)
+torch
+transformers
+# memory_mcqa_client.py --embedder viclip (OpenVINO package, CPU / Intel GPU)
+openvino
+ftfy

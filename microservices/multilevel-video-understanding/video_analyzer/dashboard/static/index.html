@@ -1,0 +1,149 @@
+<!-- SPDX-FileCopyrightText: (C) 2026 Intel Corporation -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video Memory · Dashboard</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="brand-icon">◈</span>
+    <div>Video Memory <span class="light">/ Dashboard</span><small>MULTILEVEL VIDEO UNDERSTANDING</small></div></div>
+  <nav class="views"><button id="view-inspector" class="tab active">◈ &nbsp; Inspector</button>
+    <button id="view-workbench" class="tab">▤ &nbsp; Workbench</button></nav>
+  <span id="service" class="local-dot">CONNECTING…</span>
+</header>
+<main id="inspector-view">
+  <aside>
+    <div class="list-title">Video memories <span id="count">0</span></div>
+    <input id="filter" type="search" placeholder="Search name / memory id" aria-label="Search memories">
+    <div class="select-row">
+      <label><input id="select-all" type="checkbox"> Select all</label>
+      <button id="download-selected" disabled>Download ↓</button>
+    </div>
+    <div id="memories"></div>
+    <div id="list-status" class="hint" role="status"></div>
+  </aside>
+
+  <section class="workspace">
+    <div class="video-heading">
+      <div><span class="eyebrow">MEMORY INSPECTOR</span><h1 id="title">Select a memory</h1>
+        <p id="path">Open a memory on the left to see its chapters, scenes, events and entities on a timeline.</p></div>
+      <span id="badge" class="badge">waiting</span>
+    </div>
+    <div class="tabs">
+      <button id="graph-tab" class="tab active">◈ &nbsp; Graph</button>
+      <button id="text-tab" class="tab">≡ &nbsp; Memory text</button>
+      <div class="downloads"><button id="download-svg" disabled>SVG ↓</button><button id="download-one" disabled>Memory ZIP ↓</button></div>
+    </div>
+    <section id="card" class="memory-card" hidden>
+      <div class="card-head"><span class="eyebrow">MEMORY CARD</span></div>
+      <p id="overview" class="overview"></p>
+      <div id="card-grid" class="card-grid"></div>
+    </section>
+    <div id="stats" class="stats-row"><span class="hint">chapters → scenes → events → entities, on the video timeline.</span></div>
+
+    <section id="graph-panel" class="panel">
+      <div class="graph-toolbar">
+        <div><button id="zoom-out" aria-label="Zoom out">−</button><span id="zoom-label">100%</span>
+          <button id="zoom-in" aria-label="Zoom in">＋</button><button id="fit">Fit</button></div>
+        <span>wheel to zoom · drag to pan · double-click to reset · click a node for details</span>
+      </div>
+      <div id="viewport">
+        <div id="graph" hidden></div>
+        <div id="detail" hidden></div>
+        <div id="empty"><span>◈</span><h2>From video to structured memory</h2><p>Pick a memory to explore its events, people and timeline</p></div>
+      </div>
+      <div class="graph-legend"><span class="gold-dot"></span><span id="legend">Gold = the clicked node and its neighbours, or the evidence of an indexed question</span>
+        <span class="edge-key">edges: <b class="c-who">who</b> <b class="c-with">with</b> <b class="c-where">where</b>
+          <b class="c-because">because</b> <b class="c-rel">relation</b></span></div>
+    </section>
+
+    <section id="text-panel" class="panel" hidden>
+      <div class="raw-toolbar"><label for="page">Page</label><select id="page"></select><span id="page-count"></span></div>
+      <pre id="raw-text">Select a memory.</pre>
+    </section>
+
+    <section class="panel inspector-section">
+      <div class="section-heading"><div><span class="eyebrow">INDEX THE MEMORY</span><h2>Memory APIs and how a question is indexed</h2></div>
+        <span id="qa-state" class="badge">idle</span></div>
+      <table class="api-table">
+        <thead><tr><th>Method</th><th>Path</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td>POST</td><td>/v1/memory</td><td>Construct the memory of a video (job), or reuse it — same video content and configuration</td></tr>
+          <tr><td>POST</td><td>/v1/memory/import</td><td>Register a memory built elsewhere (the state format below)</td></tr>
+          <tr><td>GET</td><td>/v1/memory · /v1/memory/{id}</td><td>List memories · metadata and build stages</td></tr>
+          <tr><td>GET</td><td>/v1/memory/{id}/state · /captions</td><td>The memory (overview, scenes, entities, events, relations) · chunk captions</td></tr>
+          <tr><td>GET</td><td>/v1/memory/{id}/index</td><td>The query index (units, events, entities, captions) a client chooses clips and builds its prompt from</td></tr>
+          <tr><td>GET</td><td>/v1/memory/export?ids=…</td><td>Download memories as a zip</td></tr>
+          <tr><td>PATCH · DELETE</td><td>/v1/memory/{id}</td><td>Pin · delete (DELETE /v1/memory?confirm=true clears many)</td></tr>
+          <tr class="step-row"><td>GET</td><td>/v1/memory/{id}/units</td><td><b>1</b> 20 s units with text and frame times — what a client embeds (text + video vectors)</td></tr>
+          <tr class="step-row"><td>POST</td><td>/v1/memory/{id}/query/contract</td><td><b>2</b> Question → evidence contract: target, anchors (cast entities, events, on-screen text), constraint, sub-queries, operators</td></tr>
+          <tr class="step-row"><td>POST</td><td>/v1/memory/{id}/query/graph-ops</td><td><b>3</b> Typed graph operators on the memory (entity, ocr, time_window, occurrence, stretch, order, intersect) → matching units</td></tr>
+        </tbody>
+      </table>
+      <p class="hint">Type a question (and optionally its answer) to see steps 1–3 on this memory: each request, its response, and the
+        anchor entities with their events, the on-screen text hits and the time windows highlighted on the graph. Ranking
+        units, choosing clips and answering are the client's (embeddings + its own vision model; see
+        <code>examples/memory_mcqa_client.py</code>).</p>
+      <form id="qa-form">
+        <div class="question-editors">
+          <label>Question<textarea id="qa-question" rows="3" required placeholder="What superpower does the girl in the yellow shirt have?"></textarea></label>
+          <label>Answer <span class="muted">optional; one per line for multiple choice options</span>
+            <textarea id="qa-options" rows="3" placeholder="Telekinesis"></textarea></label>
+        </div>
+        <div class="qa-actions"><label class="inline"><input id="qa-highlight" type="checkbox" checked> Highlight on the graph</label>
+          <button id="qa-send" class="primary" type="submit" disabled>Index question</button>
+          <span id="qa-status" role="status">Select a memory first.</span></div>
+      </form>
+      <div id="qa-steps"></div>
+    </section>
+  </section>
+</main>
+
+<section id="workbench-view" class="workbench" hidden>
+  <section class="panel inspector-section">
+    <div class="section-heading"><div><span class="eyebrow">CONSTRUCT</span><h2>Build or reuse a memory</h2></div>
+      <span class="muted">POST /v1/memory</span></div>
+    <form id="construct-form" class="construct-row">
+      <label>Video <span class="muted">path or URL as the service sees it (under VIDEO_ALLOWED_PATHS)</span>
+        <input id="c-video" required placeholder="/app/videos/match.mp4"></label>
+      <label>chunk_duration (s)<input id="c-chunk" value="60"></label>
+      <label class="inline"><input id="c-force" type="checkbox"> force_rebuild</label>
+      <button class="primary" type="submit">Construct</button>
+    </form>
+    <div id="construct-status" class="hint" role="status"></div>
+  </section>
+
+  <section class="panel inspector-section">
+    <div class="section-heading"><div><span class="eyebrow">JOBS</span><h2>Jobs</h2></div>
+      <div class="filters">
+        <select id="job-status"><option value="">all statuses</option><option>queued</option><option>running</option>
+          <option>completed</option><option>failed</option><option>cancelled</option></select>
+        <select id="job-type"><option value="">all types</option><option>memory_construct</option><option>summary</option></select>
+        <label class="inline"><input id="job-auto" type="checkbox" checked> auto refresh</label>
+        <button id="job-refresh">Refresh</button></div></div>
+    <div class="table-wrap"><table class="grid" id="jobs-table">
+      <thead><tr><th>Job</th><th>Type</th><th>Memory</th><th>Status</th><th>Stage</th><th class="w-progress">Progress</th>
+        <th>ETA</th><th>Updated</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div id="jobs-status" class="hint" role="status"></div>
+  </section>
+
+  <section class="panel inspector-section">
+    <div class="section-heading"><div><span class="eyebrow">MEMORIES</span><h2>Memories</h2></div>
+      <div class="filters">
+        <input id="mem-filter" type="search" placeholder="Search name / memory id">
+        <button id="mem-download" disabled>Download selected ↓</button>
+        <button id="mem-delete" class="danger" disabled>Delete selected</button></div></div>
+    <div class="table-wrap"><table class="grid" id="mem-table">
+      <thead><tr><th><input id="mem-all" type="checkbox" aria-label="select all"></th><th>Memory</th><th>Source</th><th>Video</th>
+        <th>Events · entities</th><th>Size</th><th>Last used</th><th>State</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div id="mem-status" class="hint" role="status"></div>
+  </section>
+</section>
+</body>
+</html>
