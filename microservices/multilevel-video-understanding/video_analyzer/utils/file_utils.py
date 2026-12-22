@@ -179,7 +179,7 @@ def validate_video_path(raw: str) -> str:
     Validate video path format:
     - local path (relative/absolute)
     - file://
-    - http:// / https:// (only syntax check, no network request)
+    - http:// / https:// (syntax and public-host DNS checks, no media download)
     """
     if not raw or not isinstance(raw, str):
         raise HTTPException(
@@ -205,15 +205,24 @@ def validate_video_path(raw: str) -> str:
                 ).model_dump()
             )
     if scheme in ("http", "https"):
-        # Simple syntax / extension check
+        # Distinguish malformed URLs from DNS failures / SSRF policy rejections.
         ext = pathlib.Path(parsed.path).suffix.lower()
         video_exts = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv", ".mpeg", ".mpg"}
-        if not parsed.netloc or not _is_public_host(parsed.hostname or ""):
+        if not parsed.netloc or not parsed.hostname:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=ErrorResponse(
                     error_message="Invalid URL",
                     details="Missing host part"
+                ).model_dump()
+            )
+        if not _is_public_host(parsed.hostname):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=ErrorResponse(
+                    error_message="URL host not allowed",
+                    details="Remote video URLs require a publicly resolvable host; "
+                            "private, loopback and link-local addresses are not allowed"
                 ).model_dump()
             )
         if ext and ext not in video_exts:

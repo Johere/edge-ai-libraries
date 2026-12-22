@@ -96,10 +96,14 @@ services:
     security_opt:
       - apparmor=docker-default
       - no-new-privileges:true  # Restrict additional privileges
+    # A runaway job is OOM-killed inside the container (jobs resume after restart) instead of
+    # exhausting host memory shared with model serving (iGPU). No swap on top of the limit.
+    memswap_limit: ${SERVICE_MEM_LIMIT:-8g}
     deploy:
       resources:
         limits:
           pids: 1024
+          memory: ${SERVICE_MEM_LIMIT:-8g}
         reservations:
           cpus: '0.5'
           memory: 1G
@@ -129,6 +133,11 @@ services:
   #     - SERVICE_ROLE=worker
   #     - REDIS_URL=${REDIS_URL:-redis://redis:6379/0}
   #     - JOB_MAX_CONCURRENT=${JOB_MAX_CONCURRENT:-2}
+  #   memswap_limit: ${SERVICE_MEM_LIMIT:-8g}
+  #   deploy:
+  #     resources:
+  #       limits:
+  #         memory: ${SERVICE_MEM_LIMIT:-8g}
   #   restart: unless-stopped
 
 networks:

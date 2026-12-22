@@ -100,7 +100,7 @@ Provide the `multilevel-video-understanding` image in one of two ways:
 
 ## Step 3. Launch
 
-The Compose file ([docker/compose.yaml](https://github.com/open-edge-platform/edge-ai-libraries/blob/main/microservices/multilevel-video-understanding/docker/compose.yaml)) defines both services on a shared network: `model-serving` (the llm-scaler model serving) and `multilevel-video-understanding`. The image, mounts, and entrypoint for llm-scaler are defined under `docker/model_serving/llm-scaler/`. Choose one of the two deployment options below.
+The Compose file ([docker/compose.yaml](https://github.com/open-edge-platform/edge-ai-libraries/blob/main/microservices/multilevel-video-understanding/docker/compose.yaml)) defines services on a shared network: `model-serving` (the llm-scaler model serving), `redis` (the async job backend), and `multilevel-video-understanding`. The image, mounts, and entrypoint for llm-scaler are defined under `docker/model_serving/llm-scaler/`. Choose one of the two deployment options below.
 
 ```bash
 chmod +x ./setup_docker.sh
@@ -108,7 +108,7 @@ chmod +x ./setup_docker.sh
 
 ### Option 1 — End-to-end (bundled model serving)
 
-Start **both** the on-device model serving and the microservice together. This is the default. Compose pulls `intel/llm-scaler-vllm:0.14.0-b8.3.2` automatically and names the container `model-serving-llm-scaler`. The microservice `depends_on` the serving being **healthy**, so on the first run Compose waits while the model downloads, loads, and profiles.
+Start **all** services, including the on-device model serving, Redis, and the microservice together. This is the default. Compose pulls `intel/llm-scaler-vllm:0.14.0-b8.3.2` automatically and names the container `model-serving-llm-scaler`. The microservice `depends_on` the serving being **healthy**, so on the first run Compose waits while the model downloads, loads, and profiles.
 
 ```bash
 export TAG=2026.3.0
@@ -130,7 +130,7 @@ source docker/set_env.sh
 ./setup_docker.sh --light
 ```
 
-`--light` health-checks the configured endpoint (`VLM_BASE_URL` / `LLM_BASE_URL`); if it is already serving a model, only `multilevel-video-understanding` is started (the serving is never touched). For a **local** endpoint that is not yet healthy, `--light` transparently falls back to the full end-to-end start; for a **remote** endpoint it starts the microservice anyway and lets it retry at runtime.
+`--light` always skips `model-serving` and recreates/restarts **every other configured service**, including `redis`, `multilevel-video-understanding`, and any enabled dedicated workers. It does not probe model-serving health, start model-serving, or fall back to a full-stack start. Existing model-serving containers remain untouched; you are responsible for making the configured `VLM_BASE_URL` / `LLM_BASE_URL` reachable. Named volumes and the host memory cache are preserved. Restarting the job backend and workers can interrupt active jobs, which use the service's normal recovery behavior.
 
 Check the status and logs:
 
@@ -158,12 +158,12 @@ INFO:     Application startup complete.
 INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
 ```
 
-(In Option 2 only the `multilevel-video-understanding` container is started.)
+(In Option 2 all configured containers except `model-serving` are recreated and started.)
 
 To stop everything: `./setup_docker.sh --down`.
 
 > [!NOTE]
-> `--light` is the equivalent of `docker compose up -d --no-deps multilevel-video-understanding` plus a readiness probe of the configured endpoint — use the raw command if you prefer to manage the serving entirely yourself.
+> For the default Compose services, `--light` is equivalent to `docker compose up -d --no-deps --force-recreate redis multilevel-video-understanding`. The script discovers the configured service list and excludes only `model-serving`, so enabled workers are included automatically. `--no-deps` prevents Compose from starting model-serving indirectly.
 
 ## Uninstallation
 

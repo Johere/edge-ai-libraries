@@ -83,6 +83,7 @@ The endpoint accepts three input combinations:
 Request parameters for the summarization endpoint
 
 - **video**: *Required.*. Path to the video file, support 'file:/', 'http://', 'https://' and local path. Local paths must be within one of the JSON-array directories configured by `VIDEO_ALLOWED_PATHS` (default: `[/app, /tmp]`). Set to the string `"none"` for caption-only mode (requires `video_subtitles`).
+- **Remote video URL policy**: The host must resolve to public addresses from the service environment. Private, loopback and link-local targets are rejected by SSRF protection, including internal DNS names that resolve to such addresses. DNS resolution failures are also rejected before a job is created. For internal media, use a service-visible local file under `VIDEO_ALLOWED_PATHS`; the local-file allowlist does not permit private remote URLs. `PROMPT_URL_ALLOWLIST` applies only to prompt content, not video downloads.
 - **PROMPT_URL_ALLOWLIST**: Deployment environment variable containing a JSON array of exact HTTPS prompt URLs permitted for dynamic-task `content.url` input. It defaults to `[]`; configure each permitted URL explicitly.
 - **video_subtitles**: *Optional*. Subtitles in SubRip (.srt) format, as one of `{"path": "/app/subs.srt"}` (a local .srt file readable by the service, e.g. after `docker cp` — mirrors the local-path support of `video`), `{"url": "https://..."}`, `{"text": "<srt>"}`, or `{"b64gzip": "<base64 of gzipped srt>"}`. Required when `video` is `"none"`. Local file, inline text and `b64gzip` inputs are capped by `MAX_SUBTITLE_BYTES`.
 - **task**: *Optional*. Prompt task selecting the summarization flavor. Built-in values: `"summary"` (English, default) and `"summary_zh"` (Chinese). Any other value must be a dynamic task registered via the Prompt Tasks API (see section 4); unknown names are rejected.
@@ -290,6 +291,7 @@ Memories are cached under `VIDEO_SUMMARY_CACHE/memory/`. A memory is identified 
 ```
 
 - **video**: same forms as `POST /v1/summary`.
+- **Remote video URLs**: the public-host policy of section 3 also applies here; a rejected URL returns `400` without creating a job. Local media must be placed in a service-visible directory under `VIDEO_ALLOWED_PATHS`.
 - **profile**: memory profile version. `1.0.0`: 60 s uniform captions, then phases 1-3.
 - **processor_kwargs**: chunking only (`chunking_method`, `chunk_duration`, `process_fps`, and the pelt parameters of section 3). Other keys return `400`. Different chunking gives a different memory. Results were validated with the profile defaults.
 - Responses: `200 {"status": "ready", "memory_id", "overview"}` when the memory exists (`overview`: the memory's description of the whole video); `202 {"status": "queued" | "running", "memory_id", "job_id"}` otherwise (a request for a memory that is already being built joins that job). For a URL video, `memory_id` is set on the job once the video was downloaded and hashed. `507` when free disk space is below `MEMORY_MIN_FREE_GB`.

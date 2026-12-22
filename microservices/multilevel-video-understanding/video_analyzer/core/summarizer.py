@@ -797,7 +797,12 @@ class VideoSummarizer:
     def _read_frames(self, frame_idx: List[int]) -> List[Image.Image]:
         # Use lock to prevent concurrent access to video reader
         with self.vr_lock:
-            raw_frames = self.vr.get_batch(frame_idx).asnumpy()
+            try:
+                raw_frames = self.vr.get_batch(frame_idx).asnumpy()
+            finally:
+                # decord 0.6 keeps decoding ahead after a random-access read and buffers every
+                # frame (~1 GB/s for 720p) until the next read; seeking to 0 stops it.
+                self.vr.seek(0)
         raw_images = [Image.fromarray(v.astype('uint8')) for v in raw_frames]
         return [img.resize((settings.VIDEO_FRAME_WIDTH, settings.VIDEO_FRAME_HEIGHT)) for img in raw_images]
 
