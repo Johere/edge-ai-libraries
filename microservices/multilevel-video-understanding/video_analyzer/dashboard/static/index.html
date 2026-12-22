@@ -106,15 +106,17 @@
 </main>
 
 <section id="workbench-view" class="workbench" hidden>
+  <div id="wb-summary" class="wb-summary"></div>
+
   <section class="panel inspector-section">
     <div class="section-heading"><div><span class="eyebrow">CONSTRUCT</span><h2>Build or reuse a memory</h2></div>
-      <span class="muted">POST /v1/memory</span></div>
+      <span class="muted">POST /v1/memory · a video seen before is reused, not rebuilt</span></div>
     <form id="construct-form" class="construct-row">
       <label>Video <span class="muted">path or URL as the service sees it (under VIDEO_ALLOWED_PATHS)</span>
-        <input id="c-video" required placeholder="/app/videos/match.mp4"></label>
-      <label>chunk_duration (s)<input id="c-chunk" value="60"></label>
+        <input id="c-video" required placeholder="/app/videos/match.mp4" spellcheck="false"></label>
+      <label>chunk_duration (s)<input id="c-chunk" type="number" min="5" step="1" value="60"></label>
       <label class="inline"><input id="c-force" type="checkbox"> force_rebuild</label>
-      <button class="primary" type="submit">Construct</button>
+      <button class="primary" type="submit" id="c-submit">Construct</button>
     </form>
     <div id="construct-status" class="hint" role="status"></div>
   </section>
@@ -122,28 +124,30 @@
   <section class="panel inspector-section">
     <div class="section-heading"><div><span class="eyebrow">JOBS</span><h2>Jobs</h2></div>
       <div class="filters">
-        <select id="job-status"><option value="">all statuses</option><option>queued</option><option>running</option>
+        <select id="job-status" aria-label="status"><option value="">all statuses</option><option>queued</option><option>running</option>
           <option>completed</option><option>failed</option><option>cancelled</option></select>
-        <select id="job-type"><option value="">all types</option><option>memory_construct</option><option>summary</option></select>
-        <label class="inline"><input id="job-auto" type="checkbox" checked> auto refresh</label>
-        <button id="job-refresh">Refresh</button></div></div>
-    <div class="table-wrap"><table class="grid" id="jobs-table">
-      <thead><tr><th>Job</th><th>Type</th><th>Memory</th><th>Status</th><th>Stage</th><th class="w-progress">Progress</th>
-        <th>ETA</th><th>Updated</th><th></th></tr></thead><tbody></tbody></table></div>
-    <div id="jobs-status" class="hint" role="status"></div>
+        <select id="job-type" aria-label="type"><option value="">all types</option><option value="memory_construct">memory construct</option><option value="summary">summary</option></select>
+        <label class="inline"><input id="job-auto" type="checkbox" checked> live</label>
+        <button id="job-refresh" title="Refresh now">⟳</button></div></div>
+    <div id="jobs"></div>
+    <div class="list-foot"><span id="jobs-status" class="hint" role="status"></span><button id="jobs-more" hidden>Load more</button></div>
   </section>
 
   <section class="panel inspector-section">
     <div class="section-heading"><div><span class="eyebrow">MEMORIES</span><h2>Memories</h2></div>
       <div class="filters">
         <input id="mem-filter" type="search" placeholder="Search name / memory id">
-        <button id="mem-download" disabled>Download selected ↓</button>
-        <button id="mem-delete" class="danger" disabled>Delete selected</button></div></div>
+        <button id="mem-download" disabled>Download ↓</button>
+        <button id="mem-delete" class="danger" disabled>Delete</button></div></div>
     <div class="table-wrap"><table class="grid" id="mem-table">
-      <thead><tr><th><input id="mem-all" type="checkbox" aria-label="select all"></th><th>Memory</th><th>Source</th><th>Video</th>
-        <th>Events · entities</th><th>Size</th><th>Last used</th><th>State</th><th></th></tr></thead><tbody></tbody></table></div>
+      <thead><tr><th class="w-check"><input id="mem-all" type="checkbox" aria-label="select all"></th>
+        <th data-sort="name" class="sortable">Memory</th><th>Source</th><th data-sort="duration" class="sortable">Video</th>
+        <th data-sort="events" class="sortable">Events · entities</th><th data-sort="build" class="sortable">Build</th>
+        <th data-sort="size" class="sortable">Size</th><th data-sort="used" class="sortable">Last used</th><th>State</th><th></th></tr></thead>
+      <tbody></tbody></table></div>
     <div id="mem-status" class="hint" role="status"></div>
   </section>
 </section>
+<div id="toasts" aria-live="polite"></div>
 </body>
 </html>

@@ -568,23 +568,39 @@ $("detail").addEventListener("click", (ev) => {
 window.addEventListener("resize", fit);
 
 // ------------------------------------------------------------------ workbench
-const wbSelected = new Set();
-let wbMemories = [];
-let wbTimer = null;
-const openEvents = new Set();             // job ids whose events are expanded
-const ago = (ts) => { if (!ts) return "—"; const d = Date.now() / 1000 - ts;
-  return d < 60 ? `${Math.round(d)} s ago` : d < 3600 ? `${Math.round(d / 60)} min ago` : d < 86400 ? `${(d / 3600).toFixed(1)} h ago` : new Date(ts * 1000).toLocaleDateString(); };
+// Jobs (live: list every 3 s, running times tick every second, open details tail their events),
+// a construct form, and the memories table (sort, pin, delete, download).
+const MEMORY_STAGES = ["fingerprint", "caption", "phase1", "phase2", "phase3"];
+const STAGE_LABEL = { fingerprint: "fingerprint", caption: "captions", phase1: "skeleton", phase2: "events", phase3: "entity repair" };
+const TERMINAL = ["completed", "failed", "cancelled"];
 const STATUS_CLASS = { queued: "st-queued", running: "st-running", completed: "st-done", failed: "st-failed", cancelled: "st-cancelled" };
+const wb = { jobs: [], cursor: null, memories: [], selected: new Set(), open: new Map(), sort: ["used", -1], timer: null, ticker: null };
+
+const ago = (ts) => { if (!ts) return "—"; const d = Date.now() / 1000 - ts;
+  return d < 60 ? `${Math.max(0, Math.round(d))} s ago` : d < 3600 ? `${Math.round(d / 60)} min ago` : d < 86400 ? `${(d / 3600).toFixed(1)} h ago` : new Date(ts * 1000).toLocaleDateString(); };
+const hms = (s) => { if (s == null || !isFinite(s)) return "—"; s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h} h ${m} min` : m ? `${m} min ${x} s` : `${x} s`; };
+const nameOf = (memoryId) => (memoryId || "").replace(/-[0-9a-f]{16}-[0-9a-f]{8}$/, "");
+
+function toast(msg, kind = "ok") {
+  const el = document.createElement("div");
+  el.className = `toast ${kind}`;
+  el.textContent = msg;
+  $("toasts").appendChild(el);
+  setTimeout(() => el.remove(), kind === "err" ? 8000 : 3500);
+}
 
 function setView(workbench) {
   $("view-inspector").classList.toggle("active", !workbench);
   $("view-workbench").classList.toggle("active", workbench);
   $("inspector-view").hidden = workbench;
   $("workbench-view").hidden = !workbench;
-  clearInterval(wbTimer);
+  clearInterval(wb.timer);
+  clearInterval(wb.ticker);
   if (workbench) {
     refreshWorkbench();
-    wbTimer = setInterval(() => { if ($("job-auto").checked && !document.hidden) refreshJobs(); }, 3000);
+    wb.timer = setInterval(() => { if ($("job-auto").checked && !document.hidden) refreshJobs(); }, 3000);
+    wb.ticker = setInterval(tickTimes, 1000);
   } else {
     loadList();
   }
@@ -592,104 +608,249 @@ function setView(workbench) {
 
 async function refreshWorkbench() { await Promise.all([refreshJobs(), refreshMemories()]); }
 
-async function refreshJobs() {
-  const q = new URLSearchParams({ limit: "100" });
+// times of a job: run (summed over attempts), queued (before the first start), total (created -> finished / now)
+function jobTimes(j) {
+  const now = Date.now() / 1000, age = (now - j.fetched) || 0;
+  const run = j.run_seconds + (j.status === "running" ? age : 0);
+  const end = j.finished_at || now;
+  return { run, queued: j.started_at ? j.started_at - j.created_at : (j.status === "queued" ? now - j.created_at : null),
+           total: end - j.created_at, eta: TERMINAL.includes(j.status) || j.eta_s == null ? null : Math.max(0, j.eta_s - age) };
+}
+
+async function refreshJobs(more = false) {
+  const q = new URLSearchParams({ limit: "30" });
   if ($("job-status").value) q.set("status", $("job-status").value);
   if ($("job-type").value) q.set("type", $("job-type").value);
+  if (more && wb.cursor) q.set("cursor", wb.cursor);
   try {
     const d = await call("GET", `jobs?${q}`);
-    const rows = [];
-    for (const j of d.jobs) {
-      const p = j.progress || {}, pct = Math.round(p.overall_pct || (j.status === "completed" ? 100 : 0));
-      const caps = p.captions_total ? `${p.captions_done}/${p.captions_total} captions` : "";
-      const acts = [
-        ["queued", "running"].includes(j.status) ? `<button data-act="cancel" data-job="${j.job_id}">Cancel</button>` : "",
-        ["failed", "cancelled"].includes(j.status) ? `<button data-act="resume" data-job="${j.job_id}">Resume</button>` : "",
-        `<button data-act="events" data-job="${j.job_id}">${openEvents.has(j.job_id) ? "Hide events" : "Events"}</button>`,
-        j.memory_id && j.status === "completed" ? `<button data-act="open" data-mem="${esc(j.memory_id)}">Open</button>` : "",
-      ].join("");
-      rows.push(`<tr><td class="mono" title="${j.job_id}">${j.job_id.slice(0, 8)}${j.attempt > 1 ? ` <span class="muted">#${j.attempt}</span>` : ""}</td>
-        <td>${esc(j.type)}</td><td class="mono small">${esc(j.memory_id || "—")}</td>
-        <td><span class="status ${STATUS_CLASS[j.status] || ""}">${esc(j.status)}</span></td><td>${esc(j.stage || "—")}</td>
-        <td><div class="bar"><i style="width:${pct}%"></i></div><span class="small">${pct}%${caps ? " · " + caps : ""}</span>
-          ${j.error ? `<div class="err small" title="${esc(j.error)}">${esc(j.error.slice(0, 140))}</div>` : ""}</td>
-        <td>${j.eta_s != null && !["completed", "failed", "cancelled"].includes(j.status) ? dur(j.eta_s) : "—"}</td>
-        <td class="small">${ago(j.updated_at)}</td><td class="actions">${acts}</td></tr>`);
-      if (openEvents.has(j.job_id)) rows.push(`<tr class="events-row"><td colspan="9"><pre id="ev-${j.job_id}">Loading…</pre></td></tr>`);
-    }
-    $("jobs-table").querySelector("tbody").innerHTML = rows.join("") || '<tr><td colspan="9" class="hint">No jobs.</td></tr>';
-    $("jobs-status").textContent = `${d.jobs.length} jobs · refreshed ${new Date().toLocaleTimeString()}`;
-    for (const id of openEvents) loadEvents(id);
+    const now = Date.now() / 1000;
+    d.jobs.forEach((j) => { j.fetched = now; });
+    if (more) wb.jobs.push(...d.jobs);
+    else wb.jobs = d.jobs.concat(wb.jobs.slice(30).filter((x) => !d.jobs.some((y) => y.job_id === x.job_id)));
+    wb.cursor = d.next_cursor;
+    renderJobs();
+    if (wb.memories.length) renderMemTable();        // building states follow the jobs
+    $("jobs-status").textContent = `${wb.jobs.length} jobs · updated ${new Date().toLocaleTimeString()}`;
+    $("jobs-more").hidden = !wb.cursor;
+    renderSummary();
   } catch (e) {
     $("jobs-status").textContent = `Jobs unavailable: ${e.message}`;
   }
 }
 
-async function loadEvents(jobId) {
-  const el = document.getElementById(`ev-${jobId}`);
-  if (!el) return;
-  const evs = [];
-  let cursor = null;
-  try {
-    for (let i = 0; i < 20; i++) {
-      const page = await call("GET", `jobs/${jobId}/events?limit=1000${cursor ? `&cursor=${cursor}` : ""}`);
-      evs.push(...page.events);
-      if (page.events.length < 1000) break;
-      cursor = page.next_cursor;
-    }
-  } catch (e) { el.textContent = e.message; return; }
-  const line = (e) => {
-    const t = new Date(e.ts * 1000).toLocaleTimeString(), d = e.data || {};
-    const body = e.type === "chunk_caption" ? `chunk ${d.chunk_id} [${mmss(d.start)}-${mmss(d.end)}] ${String(d.text || "").slice(0, 160)}`
-      : e.type === "log" ? `${d.level}: ${d.msg}` : JSON.stringify(d).slice(0, 220);
-    return `${t}  ${e.type.padEnd(14)} ${body}`;
-  };
-  el.textContent = `${evs.length} events (latest 60)\n` + evs.slice(-60).map(line).join("\n");
-  el.scrollTop = el.scrollHeight;
+function stepper(j) {
+  if (j.type !== "memory_construct") return `<span class="stage-text">${esc(j.stage || "—")}</span>`;
+  const cur = MEMORY_STAGES.indexOf(j.stage);
+  return `<div class="stepper">${MEMORY_STAGES.map((st, k) => {
+    const cls = j.status === "completed" || k < cur ? "done" : k === cur ? (j.status === "running" ? "now" : TERMINAL.includes(j.status) ? "stop" : "now") : "";
+    return `<span class="step-dot ${cls}" title="${STAGE_LABEL[st]}">${STAGE_LABEL[st]}</span>`;
+  }).join("")}</div>`;
 }
 
-async function refreshMemories() {
-  try {
-    wbMemories = (await call("GET", "memory")).memories.sort((a, b) => (b.last_access || 0) - (a.last_access || 0));
-  } catch (e) { $("mem-status").textContent = e.message; return; }
-  renderMemTable();
+function jobCard(j) {
+  const p = j.progress || {}, pct = j.status === "completed" ? 100 : Math.round(p.overall_pct || 0);
+  const t = jobTimes(j);
+  const caps = p.captions_total ? `${p.captions_done}/${p.captions_total} captions` : "";
+  const stagePct = j.status === "running" && p.phase_pct ? ` · stage ${Math.round(p.phase_pct)}%` : "";
+  const open = wb.open.get(j.job_id);
+  const acts = [
+    ["queued", "running"].includes(j.status) ? `<button data-act="cancel" data-job="${j.job_id}">Cancel</button>` : "",
+    ["failed", "cancelled"].includes(j.status) ? `<button data-act="resume" data-job="${j.job_id}">Resume</button>` : "",
+    j.memory_id && j.status === "completed" ? `<button data-act="open" data-mem="${esc(j.memory_id)}">Open memory</button>` : "",
+    `<button data-act="details" data-job="${j.job_id}" class="${open ? "on" : ""}">${open ? "Hide" : "Details"}</button>`,
+  ].join("");
+  return `<div class="job ${j.status}" data-job="${j.job_id}">
+    <div class="job-main">
+      <div class="job-id"><span class="status ${STATUS_CLASS[j.status] || ""}">${esc(j.status)}</span>
+        <b>${esc(nameOf(j.memory_id) || (j.type === "summary" ? "summary" : "—"))}</b>
+        <span class="muted small">${j.type === "memory_construct" ? "memory" : esc(j.type)} · ${j.job_id.slice(0, 8)}${j.attempt > 1 ? ` · attempt ${j.attempt}` : ""}</span></div>
+      <div class="job-progress">${stepper(j)}
+        <div class="bar ${j.status}"><i style="width:${pct}%"></i></div>
+        <span class="small">${pct}%${caps ? " · " + caps : ""}${stagePct}</span></div>
+      <div class="job-times" data-times="${j.job_id}">${timesHtml(j, t)}</div>
+      <div class="actions">${acts}</div>
+    </div>
+    ${j.error ? `<div class="err small">${esc(j.error)}</div>` : ""}
+    ${open ? `<div class="job-detail" id="detail-${j.job_id}">${detailShell(j, open)}</div>` : ""}
+  </div>`;
 }
+
+function timesHtml(j, t) {
+  const rows = [["run", `<b>${hms(t.run)}</b>`], t.eta != null ? ["eta", hms(t.eta)] : null, ["total", hms(t.total)], ["queued", hms(t.queued)]];
+  return rows.filter(Boolean).map(([k, v]) => `<div><span class="k">${k}</span><span>${v}</span></div>`).join("") +
+    `<div class="muted small" title="${new Date(j.created_at * 1000).toLocaleString()}">${j.finished_at ? "finished " + ago(j.finished_at) : "created " + ago(j.created_at)}</div>`;
+}
+
+function tickTimes() {           // running jobs: run time / eta advance every second without a request
+  for (const j of wb.jobs) {
+    if (j.status !== "running" && j.status !== "queued") continue;
+    const el = document.querySelector(`[data-times="${j.job_id}"]`);
+    if (el) el.innerHTML = timesHtml(j, jobTimes(j));
+  }
+}
+
+function renderJobs() {
+  // keep the scroll position of open event logs across re-renders
+  const scroll = {};
+  for (const [id] of wb.open) { const b = document.getElementById(`dbody-${id}`); if (b) scroll[id] = b.scrollTop; }
+  $("jobs").innerHTML = wb.jobs.map(jobCard).join("") || '<p class="hint">No jobs yet: construct a memory above or submit POST /v1/summary/jobs.</p>';
+  for (const [id] of wb.open) { const b = document.getElementById(`dbody-${id}`); if (b && scroll[id] != null) b.dataset.keep = scroll[id]; loadDetail(id); }
+}
+
+function detailShell(j, tab) {
+  const tabs = ["stages", "events", "result", "info"].map((t) =>
+    `<button data-tab="${t}" data-job="${j.job_id}" class="dtab ${t === tab ? "on" : ""}">${t}</button>`).join("");
+  return `<div class="dtabs">${tabs}${tab === "events" ? `<span class="evfilter">${["all", "log", "chunk_caption", "stage", "error"].map((f) =>
+    `<button data-evf="${f}" data-job="${j.job_id}" class="chip-btn ${(wb.evFilter || "all") === f ? "on" : ""}">${f === "chunk_caption" ? "captions" : f}</button>`).join("")}</span>` : ""}</div>
+    <div class="dbody" id="dbody-${j.job_id}">Loading…</div>`;
+}
+
+async function fetchEvents(jobId) {
+  const evs = [];
+  let cursor = null;
+  for (let i = 0; i < 20; i++) {
+    const page = await call("GET", `jobs/${jobId}/events?limit=1000${cursor ? `&cursor=${cursor}` : ""}`);
+    evs.push(...page.events);
+    if (page.events.length < 1000) break;
+    cursor = page.next_cursor;
+  }
+  return evs;
+}
+
+async function loadDetail(jobId) {
+  const body = document.getElementById(`dbody-${jobId}`);
+  const j = wb.jobs.find((x) => x.job_id === jobId);
+  if (!body || !j) return;
+  const tab = wb.open.get(jobId);
+  if (tab === "info") {
+    const rows = [["job id", j.job_id], ["type", j.type], ["memory id", j.memory_id], ["status", j.status], ["attempt", j.attempt],
+                  ["created", new Date(j.created_at * 1000).toLocaleString()], ["first started", j.started_at && new Date(j.started_at * 1000).toLocaleString()],
+                  ["finished", j.finished_at && new Date(j.finished_at * 1000).toLocaleString()], ["run time", hms(jobTimes(j).run)], ["error", j.error]];
+    body.innerHTML = `<dl class="kv">${rows.filter(([, v]) => v != null && v !== "").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`;
+    return;
+  }
+  if (tab === "result") {
+    body.innerHTML = j.result ? `<pre>${esc(JSON.stringify(j.result, null, 2))}</pre>` : '<p class="hint">No result yet (available once the job completes).</p>';
+    return;
+  }
+  let evs;
+  try { evs = await fetchEvents(jobId); } catch (e) { body.textContent = e.message; return; }
+  if (!document.getElementById(`dbody-${jobId}`)) return;
+  if (tab === "stages") {
+    // stage durations from stage_started / stage_finished events (per attempt; a resumed stage restarts)
+    const rows = [];
+    let attempt = 1;
+    const open = {};
+    for (const e of evs) {
+      const d = e.data || {};
+      if (e.type === "retry") {
+        const next = d.attempt || attempt + 1;
+        rows.push({ marker: next > attempt ? `attempt ${next} · ${d.reason || "resumed"}` : `${d.reason || "restarted"} · attempt ${next} continues`, ts: e.ts });
+        attempt = next;
+      }
+      if (e.type === "stage_started") open[d.stage] = e.ts;
+      if (e.type === "stage_finished" && d.stage in open) {
+        const { stage, ...rest } = d;
+        rows.push({ stage, start: open[stage], took: e.ts - open[stage], detail: Object.entries(rest).filter(([k]) => k !== "memory_id").map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(" ") });
+        delete open[stage];
+      }
+      if (e.type === "cancelled" || e.type === "error") rows.push({ marker: e.type === "cancelled" ? "cancelled" : `error: ${d.message || ""}`, ts: e.ts });
+    }
+    const now = Date.now() / 1000;
+    for (const [stage, ts] of Object.entries(open))
+      if (j.status === "running") rows.push({ stage, start: ts, took: now - ts, running: true });
+    body.innerHTML = rows.length ? `<table class="grid compact"><thead><tr><th>Stage</th><th>Started</th><th>Took</th><th>Result</th></tr></thead><tbody>${rows.map((r) => r.marker
+      ? `<tr class="marker"><td colspan="4">${esc(r.marker)} · ${new Date(r.ts * 1000).toLocaleTimeString()}</td></tr>`
+      : `<tr><td>${esc(STAGE_LABEL[r.stage] || r.stage)}</td><td class="small">${new Date(r.start * 1000).toLocaleTimeString()}</td>
+         <td><b>${hms(r.took)}</b>${r.running ? ' <span class="muted small">running</span>' : ""}</td><td class="small mono">${esc(r.detail || "")}</td></tr>`).join("")}</tbody></table>`
+      : '<p class="hint">No stage has started yet.</p>';
+    return;
+  }
+  const f = wb.evFilter || "all";
+  const keep = (e) => f === "all" || e.type === f || (f === "stage" && e.type.startsWith("stage_")) || (f === "error" && ["error", "retry", "cancelled"].includes(e.type));
+  const line = (e) => {
+    const d = e.data || {};
+    const body2 = e.type === "chunk_caption" ? `chunk ${d.chunk_id} [${mmss(d.start)}–${mmss(d.end)}] ${String(d.text || "")}`
+      : e.type === "log" ? `${d.level}: ${d.msg}` : JSON.stringify(d);
+    return `<div class="ev ev-${e.type}"><span class="t">${new Date(e.ts * 1000).toLocaleTimeString()}</span><span class="ty">${esc(e.type)}</span><span class="b">${esc(body2)}</span></div>`;
+  };
+  const shown = evs.filter(keep);
+  const kept = body.dataset.keep != null ? +body.dataset.keep : null;
+  const stick = kept == null || body.scrollHeight - kept - body.clientHeight < 30;
+  body.innerHTML = `<div class="evcount muted small">${shown.length} of ${evs.length} events${shown.length > 300 ? " (latest 300)" : ""}</div>` + shown.slice(-300).map(line).join("");
+  body.scrollTop = stick ? body.scrollHeight : kept;
+}
+
+function renderSummary() {
+  const c = (st) => wb.jobs.filter((j) => j.status === st).length;
+  const size = wb.memories.reduce((a, m) => a + (m.size_bytes || 0), 0);
+  const items = [[c("running"), "running", "st-running"], [c("queued"), "queued", "st-queued"], [c("failed"), "failed", "st-failed"],
+                 [c("completed"), "completed", "st-done"], [wb.memories.filter((m) => m.complete).length, "memories", ""],
+                 [wb.memories.filter((m) => m.pinned).length, "pinned", ""], [`${(size / 1048576).toFixed(1)} MB`, "on disk", ""]];
+  $("wb-summary").innerHTML = items.map(([v, k, cls]) => `<span class="chip ${cls}"><b>${esc(v)}</b>${esc(k)}</span>`).join("");
+}
+
+// ---- memories table
+async function refreshMemories() {
+  try { wb.memories = (await call("GET", "memory")).memories; }
+  catch (e) { $("mem-status").textContent = e.message; return; }
+  renderMemTable();
+  renderSummary();
+}
+
+const SORT_KEY = { name: (m) => (m.video_name || m.memory_id).toLowerCase(), duration: (m) => m.video_duration || 0,
+                   events: (m) => m.bundle?.events || 0, build: (m) => m.build_seconds || 0, size: (m) => m.size_bytes || 0,
+                   used: (m) => m.last_access || 0 };
 
 function renderMemTable() {
   const q = $("mem-filter").value.trim().toLowerCase();
-  const shown = wbMemories.filter((m) => !q || m.memory_id.toLowerCase().includes(q) || (m.video_name || "").toLowerCase().includes(q));
-  for (const id of [...wbSelected]) if (!wbMemories.some((m) => m.memory_id === id)) wbSelected.delete(id);
+  const [key, dir] = wb.sort;
+  const shown = wb.memories.filter((m) => !q || m.memory_id.toLowerCase().includes(q) || (m.video_name || "").toLowerCase().includes(q))
+    .sort((a, b) => { const x = SORT_KEY[key](a), y = SORT_KEY[key](b); return (x < y ? -1 : x > y ? 1 : 0) * dir; });
+  for (const id of [...wb.selected]) if (!wb.memories.some((m) => m.memory_id === id)) wb.selected.delete(id);
+  document.querySelectorAll("#mem-table th[data-sort]").forEach((th) => {
+    th.classList.toggle("sorted", th.dataset.sort === key);
+    th.dataset.dir = th.dataset.sort === key ? (dir > 0 ? "▲" : "▼") : "";
+  });
+  const building = new Map(wb.jobs.filter((j) => j.memory_id && !TERMINAL.includes(j.status)).map((j) => [j.memory_id, j]));
   $("mem-table").querySelector("tbody").innerHTML = shown.map((m) => {
-    const b = m.bundle || {};
+    const b = m.bundle || {}, job = building.get(m.memory_id);
     const video = m.video && m.video !== "none" ? m.video.split("/").pop() : "text-only";
-    return `<tr><td><input type="checkbox" data-sel="${esc(m.memory_id)}" ${wbSelected.has(m.memory_id) ? "checked" : ""} ${m.complete ? "" : "disabled"}></td>
+    const state = m.complete ? '<span class="status st-done">ready</span>'
+      : job ? `<a href="#" class="status st-running" data-act="job" data-job="${job.job_id}">building ${Math.round(job.progress?.overall_pct || 0)}%</a>`
+      : '<span class="status st-cancelled">incomplete</span>';
+    return `<tr title="${esc(m.overview || "")}"><td class="w-check"><input type="checkbox" data-sel="${esc(m.memory_id)}" ${wb.selected.has(m.memory_id) ? "checked" : ""} ${m.complete ? "" : "disabled"}></td>
       <td><b>${esc(m.video_name || m.memory_id)}</b><div class="mono small muted">${esc(m.memory_id)}</div></td>
-      <td>${esc(m.source || "construct")}</td><td class="small">${esc(video)}${m.video_duration ? ` · ${mmss(m.video_duration)}` : ""}</td>
-      <td>${b.events ?? "—"} · ${b.entities ?? "—"}</td><td class="small">${m.size_bytes ? (m.size_bytes / 1048576).toFixed(1) + " MB" : "—"}</td>
+      <td class="small">${esc(m.source || "construct")}</td>
+      <td class="small">${esc(video)}${m.video_duration ? `<div class="muted">${hms(m.video_duration)}</div>` : ""}</td>
+      <td>${b.events ?? "—"} · ${b.entities ?? "—"}</td>
+      <td class="small">${m.build_seconds != null ? hms(m.build_seconds) : "—"}</td>
+      <td class="small">${m.size_bytes ? (m.size_bytes / 1048576).toFixed(1) + " MB" : "—"}</td>
       <td class="small">${ago(m.last_access)}</td>
-      <td>${m.complete ? '<span class="status st-done">ready</span>' : '<span class="status st-running">building</span>'}${m.pinned ? ' <span class="status st-pin">pinned</span>' : ""}</td>
+      <td>${state}${m.pinned ? ' <span class="status st-pin">pinned</span>' : ""}</td>
       <td class="actions">${m.complete ? `<button data-act="open" data-mem="${esc(m.memory_id)}">Open</button>
         <button data-act="pin" data-mem="${esc(m.memory_id)}" data-pinned="${m.pinned ? 1 : 0}">${m.pinned ? "Unpin" : "Pin"}</button>
-        <button data-act="download" data-mem="${esc(m.memory_id)}">↓</button>` : ""}
-        <button data-act="delete" data-mem="${esc(m.memory_id)}" class="danger">Delete</button></td></tr>`;
-  }).join("") || '<tr><td colspan="9" class="hint">No memories.</td></tr>';
-  $("mem-all").checked = shown.some((m) => m.complete) && shown.filter((m) => m.complete).every((m) => wbSelected.has(m.memory_id));
-  $("mem-download").disabled = $("mem-delete").disabled = wbSelected.size === 0;
-  $("mem-download").textContent = `Download selected${wbSelected.size ? ` (${wbSelected.size})` : ""} ↓`;
-  $("mem-status").textContent = `${shown.length} of ${wbMemories.length} memories · ${(wbMemories.reduce((a, m) => a + (m.size_bytes || 0), 0) / 1048576).toFixed(1)} MB`;
+        <button data-act="download" data-mem="${esc(m.memory_id)}" title="Download zip">↓</button>` : ""}
+        <button data-act="delete" data-mem="${esc(m.memory_id)}" class="danger" ${m.pinned ? 'title="Unpin to delete" disabled' : ""}>Delete</button></td></tr>`;
+  }).join("") || '<tr><td colspan="10" class="hint">No memories.</td></tr>';
+  const sel = shown.filter((m) => m.complete);
+  $("mem-all").checked = sel.length > 0 && sel.every((m) => wb.selected.has(m.memory_id));
+  $("mem-download").disabled = $("mem-delete").disabled = wb.selected.size === 0;
+  $("mem-download").textContent = `Download${wb.selected.size ? ` ${wb.selected.size}` : ""} ↓`;
+  $("mem-delete").textContent = `Delete${wb.selected.size ? ` ${wb.selected.size}` : ""}`;
+  $("mem-status").textContent = `${shown.length} of ${wb.memories.length} memories · hover a row for its overview`;
 }
 
 async function deleteMemory(id) {
-  try {
-    await fetch(`${API}/memory/${encodeURIComponent(id)}`, { method: "DELETE" }).then(async (r) => {
-      if (r.status === 409) {
-        if (!confirm(`${id} is being built. Cancel its job and delete it?`)) return;
-        const f = await fetch(`${API}/memory/${encodeURIComponent(id)}?force=true`, { method: "DELETE" });
-        if (!f.ok) throw new Error(`HTTP ${f.status}`);
-      } else if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    });
-    wbSelected.delete(id);
-  } catch (e) { $("mem-status").textContent = `Delete ${id}: ${e.message}`; }
+  let r = await fetch(`${API}/memory/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (r.status === 409) {
+    if (!confirm(`${id} is being built. Cancel its job and delete it?`)) return false;
+    r = await fetch(`${API}/memory/${encodeURIComponent(id)}?force=true`, { method: "DELETE" });
+  }
+  if (!r.ok) { toast(`Delete ${id}: HTTP ${r.status}`, "err"); return false; }
+  wb.selected.delete(id);
+  return true;
 }
 
 function openInInspector(id) {
@@ -697,67 +858,95 @@ function openInInspector(id) {
   loadList().then(() => show(id));
 }
 
+function focusJob(jobId) {
+  $("job-status").value = "";
+  wb.open.set(jobId, "stages");
+  refreshJobs().then(() => document.querySelector(`.job[data-job="${jobId}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" }));
+}
+
 $("view-inspector").addEventListener("click", () => setView(false));
 $("view-workbench").addEventListener("click", () => setView(true));
 $("job-refresh").addEventListener("click", refreshWorkbench);
-$("job-status").addEventListener("change", refreshJobs);
-$("job-type").addEventListener("change", refreshJobs);
+$("job-status").addEventListener("change", () => refreshJobs());
+$("job-type").addEventListener("change", () => refreshJobs());
+$("jobs-more").addEventListener("click", () => refreshJobs(true));
 $("mem-filter").addEventListener("input", renderMemTable);
-$("jobs-table").addEventListener("click", async (ev) => {
-  const b = ev.target.closest("button[data-act]");
-  if (!b) return;
-  const { act, job, mem } = b.dataset;
+$("jobs").addEventListener("click", async (ev) => {
+  const t = ev.target.closest("button");
+  if (!t) return;
+  const job = t.dataset.job;
+  if (t.dataset.tab) { wb.open.set(job, t.dataset.tab); renderJobs(); return; }
+  if (t.dataset.evf) { wb.evFilter = t.dataset.evf; renderJobs(); return; }
+  const act = t.dataset.act;
+  if (act === "details") { wb.open.has(job) ? wb.open.delete(job) : wb.open.set(job, "stages"); renderJobs(); return; }
+  if (act === "open") return openInInspector(t.dataset.mem);
   try {
-    if (act === "cancel") await call("POST", `jobs/${job}/cancel`);
-    if (act === "resume") await call("POST", `jobs/${job}/resume`);
-    if (act === "events") openEvents.has(job) ? openEvents.delete(job) : openEvents.add(job);
-    if (act === "open") return openInInspector(mem);
-  } catch (e) { $("jobs-status").textContent = e.message; }
-  refreshJobs();
+    if (act === "cancel") { if (!confirm("Cancel this job? Finished captions and phases are kept for a resume.")) return;
+                            await call("POST", `jobs/${job}/cancel`); toast("Job cancelled"); }
+    if (act === "resume") { await call("POST", `jobs/${job}/resume`); toast("Job resumed: finished work is reused"); }
+  } catch (e) { toast(e.message, "err"); }
+  refreshWorkbench();
 });
+document.querySelectorAll("#mem-table th[data-sort]").forEach((th) => th.addEventListener("click", () => {
+  wb.sort = [th.dataset.sort, wb.sort[0] === th.dataset.sort ? -wb.sort[1] : (th.dataset.sort === "name" ? 1 : -1)];
+  renderMemTable();
+}));
 $("mem-table").addEventListener("click", async (ev) => {
   const sel = ev.target.closest("input[data-sel]");
-  if (sel) { sel.checked ? wbSelected.add(sel.dataset.sel) : wbSelected.delete(sel.dataset.sel); return renderMemTable(); }
-  const b = ev.target.closest("button[data-act]");
+  if (sel) { sel.checked ? wb.selected.add(sel.dataset.sel) : wb.selected.delete(sel.dataset.sel); return renderMemTable(); }
+  const b = ev.target.closest("[data-act]");
   if (!b) return;
+  ev.preventDefault();
   const id = b.dataset.mem;
+  if (b.dataset.act === "job") return focusJob(b.dataset.job);
   if (b.dataset.act === "open") return openInInspector(id);
   if (b.dataset.act === "download") return download([id]);
   if (b.dataset.act === "pin") {
-    try { await call("PATCH", `memory/${encodeURIComponent(id)}`, { pinned: b.dataset.pinned !== "1" }); }
-    catch (e) { $("mem-status").textContent = e.message; }
+    try { await call("PATCH", `memory/${encodeURIComponent(id)}`, { pinned: b.dataset.pinned !== "1" });
+          toast(b.dataset.pinned === "1" ? "Unpinned" : "Pinned: never removed by cleanup"); }
+    catch (e) { toast(e.message, "err"); }
   }
   if (b.dataset.act === "delete") {
     if (!confirm(`Delete memory ${id}? This cannot be undone.`)) return;
-    await deleteMemory(id);
+    if (await deleteMemory(id)) toast(`Deleted ${nameOf(id)}`);
   }
   refreshMemories();
 });
 $("mem-all").addEventListener("change", (ev) => {
   const q = $("mem-filter").value.trim().toLowerCase();
-  for (const m of wbMemories) if (m.complete && (!q || m.memory_id.toLowerCase().includes(q) || (m.video_name || "").toLowerCase().includes(q)))
-    ev.target.checked ? wbSelected.add(m.memory_id) : wbSelected.delete(m.memory_id);
+  for (const m of wb.memories) if (m.complete && (!q || m.memory_id.toLowerCase().includes(q) || (m.video_name || "").toLowerCase().includes(q)))
+    ev.target.checked ? wb.selected.add(m.memory_id) : wb.selected.delete(m.memory_id);
   renderMemTable();
 });
-$("mem-download").addEventListener("click", () => download([...wbSelected]));
+$("mem-download").addEventListener("click", () => download([...wb.selected]));
 $("mem-delete").addEventListener("click", async () => {
-  const ids = [...wbSelected];
+  const ids = [...wb.selected].filter((id) => !wb.memories.find((m) => m.memory_id === id)?.pinned);
+  if (!ids.length) return toast("Pinned memories are not deleted; unpin them first", "err");
   if (!confirm(`Delete ${ids.length} memories? This cannot be undone.`)) return;
-  for (const id of ids) await deleteMemory(id);
+  let n = 0;
+  for (const id of ids) if (await deleteMemory(id)) n++;
+  toast(`Deleted ${n} memories`);
   refreshMemories();
 });
 $("construct-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const body = { video: $("c-video").value.trim(), force_rebuild: $("c-force").checked,
                  processor_kwargs: { chunk_duration: parseFloat($("c-chunk").value) || 60 } };
-  $("construct-status").textContent = "Submitting… (local files are fingerprinted first)";
+  $("c-submit").disabled = true;
+  $("construct-status").textContent = "Submitting… (a local file is fingerprinted first)";
   try {
     const r = await call("POST", "memory", body);
-    $("construct-status").innerHTML = r.status === "ready"
-      ? `Ready: <a href="#" data-open="${esc(r.memory_id)}">${esc(r.memory_id)}</a> (reused; nothing to build)`
-      : `${esc(r.status)}: job ${esc(r.job_id)}${r.memory_id ? ` → ${esc(r.memory_id)}` : ""}. Progress below.`;
-    refreshWorkbench();
-  } catch (e) { $("construct-status").textContent = e.message; }
+    if (r.status === "ready") {
+      $("construct-status").innerHTML = `Already built — reused <a href="#" data-open="${esc(r.memory_id)}">${esc(r.memory_id)}</a>.`;
+      toast("Memory exists: reused");
+    } else {
+      $("construct-status").textContent = `${r.status}: job ${r.job_id}${r.memory_id ? ` → ${r.memory_id}` : ""}`;
+      toast("Construction started");
+      focusJob(r.job_id);
+    }
+    refreshMemories();
+  } catch (e) { $("construct-status").textContent = e.message; toast(e.message, "err"); }
+  finally { $("c-submit").disabled = false; }
 });
 $("construct-status").addEventListener("click", (ev) => {
   const a = ev.target.closest("a[data-open]");

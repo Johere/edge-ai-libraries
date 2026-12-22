@@ -849,6 +849,7 @@ components:
         updated_at: {type: number}
         started_at: {type: number, nullable: true}
         finished_at: {type: number, nullable: true}
+        run_seconds: {type: number, description: 'Time spent running, summed over attempts (the running one included)'}
 
     JobSubmitResponse:
       type: object

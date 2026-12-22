@@ -114,7 +114,8 @@ async def run_job(ctx: Dict[str, Any], job_id: str, body: JobBody) -> None:
     if job_try > 1:
         await store.emit(job_id, JobEventType.RETRY, {"attempt": attempt, "reason": "worker restarted"})
     now = time.time()
-    await store.update(job_id, status=JobStatus.RUNNING, started_at=raw.get("started_at") or now, error=None)
+    await store.update(job_id, status=JobStatus.RUNNING, started_at=raw.get("started_at") or now, error=None,
+                       attempt_started_at=now)
     await store.heartbeat(job_id)
 
     handle = JobHandle(store, job_id, await store.get_request(job_id), attempt)
@@ -143,3 +144,4 @@ async def run_job(ctx: Dict[str, Any], job_id: str, body: JobBody) -> None:
     finally:
         heartbeat.cancel()
         reset_current_job(token)
+        await asyncio.shield(store.add_run_time(job_id, time.time() - now))

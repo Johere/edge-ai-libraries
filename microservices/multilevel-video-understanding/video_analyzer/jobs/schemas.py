@@ -64,8 +64,10 @@ class JobInfo(BaseModel):
     result: Optional[Dict[str, Any]] = Field(None, description="Job output once completed (summary jobs: the summary response)")
     created_at: float
     updated_at: float
-    started_at: Optional[float] = None
+    started_at: Optional[float] = Field(None, description="First start (kept across attempts)")
     finished_at: Optional[float] = None
+    run_seconds: float = Field(0.0, description="Time spent running, summed over attempts (the running one included); "
+                                                "excludes queueing and the time between a cancel and its resume")
 
 
 class JobSubmitResponse(BaseModel):

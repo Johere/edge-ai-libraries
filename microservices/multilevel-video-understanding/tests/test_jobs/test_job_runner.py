@@ -38,6 +38,8 @@ async def test_failed_job_resumes_and_reuses_captions():
     failed = await backend.store.get(info.job_id)
     assert failed.status == JobStatus.FAILED and "model down" in failed.error
     assert failed.progress.captions_done == 2
+    run1 = failed.run_seconds
+    assert run1 > 0                                        # the attempt's time is kept when it ends
     types = await _types(backend, info.job_id)
     assert types.count(JobEventType.CHUNK_CAPTION) == 2 and types[-1] == JobEventType.ERROR
     assert JobEventType.LOG in types                       # service logs are forwarded to the job
@@ -48,6 +50,7 @@ async def test_failed_job_resumes_and_reuses_captions():
         await run_summary_job(worker_ctx(backend, info.job_id, attempt=2), info.job_id)
     done = await backend.store.get(info.job_id)
     assert done.status == JobStatus.COMPLETED and done.attempt == 2
+    assert done.run_seconds > run1                         # summed over attempts
     assert done.result["summary"] == "the summary" and done.progress.overall_pct == 100.0
     assert sorted(fake.instances[0].prefilled_input) == [0, 1]   # only chunk 2 is captioned again
     assert (await _types(backend, info.job_id))[-1] == JobEventType.COMPLETED

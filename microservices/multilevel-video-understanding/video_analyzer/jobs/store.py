@@ -60,6 +60,18 @@ def _float_or_none(v: Optional[str]) -> Optional[float]:
     return float(v) if v else None
 
 
+def _run_seconds(raw: Dict[str, str]) -> float:
+    """Closed attempts plus the running one. Records from before run time was kept: first start to end."""
+    now = time.time()
+    if "run_seconds" not in raw and not raw.get("attempt_started_at"):
+        start = _float_or_none(raw.get("started_at"))
+        return (_float_or_none(raw.get("finished_at")) or now) - start if start else 0.0
+    run = float(raw.get("run_seconds") or 0)
+    if raw.get("attempt_started_at"):
+        run += now - float(raw["attempt_started_at"])
+    return run
+
+
 class JobStore:
     """Async access to job records and events. ``redis`` must use ``decode_responses=True``."""
 
@@ -102,6 +114,13 @@ class JobStore:
     async def update(self, job_id: str, **fields: Any) -> None:
         fields["updated_at"] = time.time()
         await self.redis.hset(_job_key(job_id), mapping=_encode(fields))
+
+    async def add_run_time(self, job_id: str, seconds: float) -> None:
+        """Close the running attempt: its time goes into run_seconds."""
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.hincrbyfloat(_job_key(job_id), "run_seconds", max(0.0, seconds))
+            pipe.hset(_job_key(job_id), "attempt_started_at", "")
+            await pipe.execute()
 
     async def heartbeat(self, job_id: str) -> None:
         await self.redis.hset(_job_key(job_id), "heartbeat_at", str(time.time()))
@@ -167,6 +186,7 @@ class JobStore:
             updated_at=float(raw["updated_at"]),
             started_at=_float_or_none(raw.get("started_at")),
             finished_at=_float_or_none(raw.get("finished_at")),
+            run_seconds=_run_seconds(raw),
         )
 
     # ------------------------------------------------------------------ events
