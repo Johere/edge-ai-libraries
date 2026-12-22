@@ -16,6 +16,7 @@ from video_analyzer.jobs.context import JobContext, reset_current_job, set_curre
 from video_analyzer.jobs.schemas import JobEventType, JobProgress, JobStatus
 from video_analyzer.jobs.store import JobStore
 from video_analyzer.utils.logger import logger
+from video_analyzer.utils.video_assets import AssetStore
 
 _MAX_ERROR_CHARS = 2000
 
@@ -141,6 +142,10 @@ async def run_job(ctx: Dict[str, Any], job_id: str, body: JobBody) -> None:
         await job_ctx.drain()
         await store.emit(job_id, JobEventType.COMPLETED, {})
         await store.finish(job_id, JobStatus.COMPLETED, result=result)
+        try:                                       # an uploaded video without persist is done with
+            await asyncio.to_thread(AssetStore().release, handle.request.get("video"))
+        except Exception as e:  # noqa: BLE001 - never fail a completed job over its upload
+            logger.warning("Could not release the uploaded video of job %s: %s", job_id, e)
     finally:
         heartbeat.cancel()
         reset_current_job(token)

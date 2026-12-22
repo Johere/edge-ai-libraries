@@ -123,8 +123,11 @@ def test_import_memory(memory_client):
     units = client.get(f"/v1/memory/{memory_id}/units").json()["units"]
     assert units and all(u["frame_times"] == [] for u in units)            # no video: text-only
     assert client.get(f"/v1/memory/{memory_id}/index").json()["units"][0]["id"] == units[0]["unit_id"]
-    ops = client.post(f"/v1/memory/{memory_id}/query/graph-ops", json={"ops": [{"id": "a", "op": "entity", "entity_id": "ann"}]})
-    assert ops.json()["results"]["a"]["units"] == ["u0", "u1"]              # ev0001 spans 10-30 s
+    ops = client.post(f"/v1/memory/{memory_id}/query/graph-ops", json={"ops": [
+        {"id": "a", "op": "entity", "entity_id": "ann"}, {"id": "t", "op": "time_window", "windows": [[25, 35]]}]}).json()
+    assert ops["results"]["a"]["units"] == ["u0", "u1"]                     # ev0001 spans 10-30 s
+    assert ops["scores"] == {"u0": 0.3, "u1": 10.3}                         # entity 0.3 + time_window 10
+    assert ops["resident_memory"].startswith("Overview: A baking show.")
 
     import io, zipfile
     z = zipfile.ZipFile(io.BytesIO(client.get("/v1/memory/export", params={"ids": [memory_id]}).content))

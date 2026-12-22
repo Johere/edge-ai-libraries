@@ -263,7 +263,7 @@ A **memory** is a structured description of one long video — overview, chapter
 
 | Method | Path | |
 |---|---|---|
-| GET | `/v1/memory` · `/v1/memory/{memory_id}` | list memories · metadata (video, overview, models, build stages, size, pinned) |
+| GET | `/v1/memory` · `/v1/memory/{memory_id}` | list memories · metadata (video, overview, models, build stages, size, pinned; `caption_gaps`: parts of the video that could not be captioned) |
 | GET | `/v1/memory/{memory_id}/state` | the memory |
 | GET | `/v1/memory/{memory_id}/captions` | chunk captions, also while the memory is being built |
 | GET | `/v1/memory/export?ids=…` | download memories as a zip |
@@ -279,5 +279,15 @@ These endpoints index a question against a memory. The service does not compute 
 | `GET /v1/memory/{id}/index` | the query index of the memory (units, events, entities, scenes, captions) |
 | `GET /v1/memory/{id}/units` | `[{unit_id, span, text, frame_times}]`: what the client embeds |
 | `POST /v1/memory/{id}/query/contract` | `{question, options?}` → the evidence the question needs (target, anchors, constraint, scope), texts to embed, graph operators |
-| `POST /v1/memory/{id}/query/graph-ops` | `{ops: [...]}` → units matched by each operator (`time_window`, `entity`, `ocr`, `occurrence`, `stretch`, `order`, `intersect`) |
+| `POST /v1/memory/{id}/query/graph-ops` | `{ops: [...], weights?}` → units matched by each operator (`time_window`, `entity`, `ocr`, `occurrence`, `stretch`, `order`, `intersect`), a score per unit, and the resident memory map (overview, timeline, cast) |
 
+## 8. Videos API
+
+Upload a video to the service and pass the returned `video` path to `POST /v1/summary`, `/v1/summary/jobs` or `/v1/memory`. Unless uploaded with `persist=true`, a video is deleted once a job using it completed; unused uploads are removed after `VIDEO_ASSET_TTL_H` hours.
+
+| Method | Path | |
+|---|---|---|
+| POST | `/v1/videos` | multipart `file`, `persist` (default `false`) → `201 {asset_id, video, filename, size_bytes, persist}` |
+| GET | `/v1/videos` · `/v1/videos/{asset_id}` | list uploads · one upload |
+| PATCH | `/v1/videos/{asset_id}` | `{"persist": true}`: keep it after use |
+| DELETE | `/v1/videos/{asset_id}` | delete an upload |

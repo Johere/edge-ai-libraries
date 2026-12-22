@@ -3,7 +3,7 @@
 
 from fastapi import APIRouter
 
-from video_analyzer.api.endpoints import health, jobs, memory, models, query, summarization, tasks
+from video_analyzer.api.endpoints import health, jobs, memory, models, query, summarization, tasks, videos
 from video_analyzer.utils.logger import logger
 
 api_router = APIRouter()
@@ -16,6 +16,7 @@ api_router.include_router(tasks.router)
 api_router.include_router(jobs.router)
 api_router.include_router(memory.router)
 api_router.include_router(query.router)
+api_router.include_router(videos.router)
 
 def available_routes():
     logger.info("Available routes are:")

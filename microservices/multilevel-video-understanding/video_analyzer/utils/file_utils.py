@@ -55,7 +55,9 @@ def validate_remote_url(raw_url: str) -> str:
 def validate_local_path(raw_path: str) -> str:
     """Resolve a service-visible media path within configured input roots."""
     requested_path = os.path.abspath(os.path.expanduser(raw_path))
-    for configured_root in settings.VIDEO_ALLOWED_PATHS:
+    # uploaded videos (POST /v1/videos) live in the cache and are always accepted
+    roots = [*settings.VIDEO_ALLOWED_PATHS, str(Path(settings.VIDEO_SUMMARY_CACHE) / "videos")]
+    for configured_root in roots:
         root = Path(configured_root).expanduser().resolve()
         relative_path = os.path.relpath(requested_path, root)
         if relative_path != os.pardir and not relative_path.startswith(os.pardir + os.sep):

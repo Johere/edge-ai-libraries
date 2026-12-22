@@ -38,6 +38,8 @@ class MemoryInfo(BaseModel):
     video_hash: Optional[str] = None
     video_duration: Optional[float] = None
     overview: Optional[str] = Field(None, description="Overall description of the video, written by the build")
+    caption_gaps: List[Dict[str, Any]] = Field(default_factory=list,
+                                               description="Chunks that could not be captioned: {chunk_id, start, end, reason}")
     profile: Optional[str] = None
     chunking: Dict[str, Any] = Field(default_factory=dict)
     models: Dict[str, Any] = Field(default_factory=dict)
@@ -47,6 +49,7 @@ class MemoryInfo(BaseModel):
     stages: Dict[str, Any] = Field(default_factory=dict, description="Per stage: what was built (counts)")
     bundle: Dict[str, Any] = Field(default_factory=dict, description="Memory size: scenes, events, entities, ...")
     usage: Optional[Dict[str, Any]] = None
+    build_seconds: Optional[float] = Field(None, description="Construction time (captions and phases, all attempts)")
     size_bytes: Optional[int] = None
     job_id: Optional[str] = Field(None, description="Job that built (or is building) it")
     created_at: Optional[float] = None

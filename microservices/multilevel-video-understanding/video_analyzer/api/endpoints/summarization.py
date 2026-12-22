@@ -18,6 +18,7 @@ from video_analyzer.jobs.backend import JobBackend
 from video_analyzer.jobs.schemas import JobSubmitResponse, JobType
 from video_analyzer.utils.logger import logger
 from video_analyzer.utils.file_utils import validate_video_path, download_to_temp
+from video_analyzer.utils.video_assets import AssetStore
 
 router = APIRouter()
 model_cfg = ModelConfig()
@@ -150,6 +151,7 @@ async def summarize_video(
                 usage=usage
             )
 
+        AssetStore().release(video_path)               # an upload without persist is done with
         return SummarizationResponse(
             status=SummarizationStatus.COMPLETED,
             summary=summary,

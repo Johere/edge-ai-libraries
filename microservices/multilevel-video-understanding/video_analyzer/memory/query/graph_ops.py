@@ -24,6 +24,11 @@ from typing import Any, Dict, List, Optional, Sequence
 from video_analyzer.memory.query.qindex import QIndex
 
 OP_TYPES = ("time_window", "entity", "ocr", "occurrence", "stretch", "order", "intersect")
+# default weight per operator kind when units are scored: the graph part of the validated fusion
+# (examples/memory_mcqa_client.py adds embedding similarity on top)
+OP_WEIGHTS = {"time_window": 10.0, "entity": 0.3, "ocr": 1.0, "occurrence": 2.0, "stretch": 2.0, "order": 0.5,
+              "intersect": 0.3}
+RESIDENT_MEMORY_CHARS = 6000      # the memory map every answer prompt carries (overview, timeline, cast)
 
 
 class OpError(ValueError):
@@ -95,6 +100,19 @@ def evaluate(q: QIndex, op: Dict[str, Any]) -> Dict[str, Any]:
         common = set.intersection(*parts) if parts else set()
         return {"units": [u["id"] for u in q.units if u["id"] in common]}
     raise OpError(f"unknown op {kind!r}; one of {OP_TYPES}")
+
+
+def score_units(ops: List[Dict[str, Any]], results: Dict[str, Dict[str, Any]],
+                weights: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """Unit -> sum of the weights of the operators that select it (units no operator selects are
+    left out: score 0). An operator's own ``weight`` wins over the per-kind weight."""
+    w = {**OP_WEIGHTS, **(weights or {})}
+    scores: Dict[str, float] = {}
+    for i, op in enumerate(ops):
+        weight = float(op.get("weight", w.get(op.get("op"), 0.0)))
+        for u in results[str(op.get("id", i))]["units"]:
+            scores[u] = scores.get(u, 0.0) + weight
+    return {u: round(s, 4) for u, s in scores.items() if s}
 
 
 def _pick(q: QIndex, parts: List[List[int]], k: int) -> Dict[str, Any]:

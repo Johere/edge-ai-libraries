@@ -272,6 +272,46 @@ paths:
         '200': {description: Zip archive, content: {application/zip: {schema: {type: string, format: binary}}}}
         '404': {description: Unknown or incomplete memory, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
 
+  /v1/videos:
+    post:
+      summary: Upload Video
+      operationId: uploadVideo
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: {type: object, properties: {file: {type: string, format: binary}, persist: {type: boolean, default: false}}, required: [file]}
+      responses:
+        '201': {description: Uploaded, content: {application/json: {schema: {$ref: '#/components/schemas/VideoAsset'}}}}
+        '400': {description: Not a video, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+        '413': {description: Too large, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+    get:
+      summary: List Uploaded Videos
+      operationId: listVideos
+      responses:
+        '200': {description: Uploads, content: {application/json: {schema: {type: object, properties: {videos: {type: array, items: {$ref: '#/components/schemas/VideoAsset'}}}}}}}
+
+  /v1/videos/{asset_id}:
+    parameters:
+      - {name: asset_id, in: path, required: true, schema: {type: string}}
+    get:
+      summary: Get Uploaded Video
+      operationId: getVideo
+      responses:
+        '200': {description: Upload, content: {application/json: {schema: {$ref: '#/components/schemas/VideoAsset'}}}}
+        '404': {description: Not found, content: {application/json: {schema: {$ref: '#/components/schemas/ErrorResponse'}}}}
+    patch:
+      summary: Keep Or Release Uploaded Video
+      operationId: patchVideo
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {persist: {type: boolean}}, required: [persist]}}}}
+      responses:
+        '200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/VideoAsset'}}}}
+    delete:
+      summary: Delete Uploaded Video
+      operationId: deleteVideo
+      responses:
+        '204': {description: Deleted}
+
   /v1/memory/import:
     post:
       summary: Import Memory
@@ -900,6 +940,16 @@ components:
           type: object
           description: Chunking only (chunking_method, chunk_duration, process_fps, pelt parameters); chunk_duration only for a text-only memory.
       required: [video]
+
+    VideoAsset:
+      type: object
+      properties:
+        asset_id: {type: string}
+        video: {type: string, description: Pass as `video` to /v1/summary or /v1/memory}
+        filename: {type: string}
+        size_bytes: {type: integer}
+        persist: {type: boolean}
+        created_at: {type: number}
 
     MemoryImportRequest:
       type: object

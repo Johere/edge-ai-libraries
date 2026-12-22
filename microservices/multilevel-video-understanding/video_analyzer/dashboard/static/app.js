@@ -130,7 +130,9 @@ function renderCard(m, s) {
     ["Memory", [["memory id", m.memory_id], ["profile", m.profile ? m.profile : null],
                 ["source", { construct: "built from the video", subtitles: "built from subtitles", import: "imported" }[m.source] || m.source],
                 ["chunking", Object.entries(m.chunking || {}).map(([k, v]) => `${k}=${v}`).join(" · ") || null],
-                ["captions", m.stages?.caption?.chunks != null ? `${m.stages.caption.chunks} chunks` : null]]],
+                ["captions", m.stages?.caption?.chunks != null ? `${m.stages.caption.chunks} chunks` : null],
+                ["caption gaps", (m.caption_gaps || []).length ? `${m.caption_gaps.length}: ` +
+                  m.caption_gaps.slice(0, 6).map((g) => `${mmss(g.start)}–${mmss(g.end)}`).join(", ") + (m.caption_gaps.length > 6 ? " …" : "") : null]]],
     ["Models", [["captions / frames (VLM)", m.models?.vlm], ["phases (LLM)", m.models?.llm],
                 ["usage", m.usage?.tok_in != null ? `${m.usage.tok_in.toLocaleString()} in · ${(m.usage.tok_out || 0).toLocaleString()} out · ${m.usage.llm_calls} calls` : null]]],
     ["Time", [["created", when(m.created_at)], ["completed", when(m.completed_at)], ["build", m.build_seconds != null ? dur(m.build_seconds) : null],
@@ -371,16 +373,21 @@ async function runIndex(ev) {
       return `target ${k.target || "?"} · anchors ${[...new Set((k.anchors || []).map((a) => a.entity || a.desc))].join(", ") || "none"} · ` +
              `constraint ${k.constraint || "none"} · ${r.ops.length} graph operators${r.contract_error ? " · " + r.contract_error : ""}`;
     });
-    const ops = await step(3, "POST", `memory/${mid}/query/graph-ops`, { ops: c.ops },
-      (r) => Object.entries(r.results).map(([k, v]) => `${k}: ${v.units.length} units`).join(" · ") || "no operators");
+    const ops = await step(3, "POST", `memory/${mid}/query/graph-ops`, { ops: c.ops }, (r) => {
+      const per = Object.entries(r.results).map(([k, v]) => `${k}: ${v.units.length} units`).join(" · ") || "no operators";
+      return `${per} · ${Object.keys(r.scores).length} units scored · resident memory ${r.resident_memory.length} chars`;
+    });
     // evidence on the graph: anchor entities (and their events), on-screen text hits, explicit time windows
     const anchors = [...new Set(((c.contract || {}).anchors || []).map((a) => a.entity).filter((e) => e && idx.ent[e]))];
     const evs = new Set(ops.results.ocr?.events || []);
     for (const a of anchors) for (const [e] of idx.evOf[a] || []) evs.add(e);
-    highlight = { entities: anchors, events: [...evs], spans: c.times || [] };
+    // the best-scored units (graph operators only) as bands
+    const spanOf = Object.fromEntries(units.units.map((u) => [u.unit_id, u.span]));
+    const top = Object.entries(ops.scores).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([u]) => spanOf[u]).filter(Boolean);
+    highlight = { entities: anchors, events: [...evs], spans: [...(c.times || []), ...top] };
     if ($("qa-highlight").checked) { focus = null; draw(false); }
-    $("legend").textContent = `Gold = indexed question: ${anchors.length} anchor entities, ${evs.size} events` +
-      (c.times.length ? `, ${c.times.length} time windows (bands)` : "");
+    $("legend").textContent = `Gold = indexed question: ${anchors.length} anchor entities, ${evs.size} events, ` +
+      `bands = ${c.times.length ? "time windows and " : ""}the ${top.length} best-scored units`;
     $("qa-status").textContent = "Done — open a step to see its request and response.";
     $("qa-state").textContent = "done";
   } catch (e) {
@@ -606,7 +613,38 @@ function setView(workbench) {
   }
 }
 
-async function refreshWorkbench() { await Promise.all([refreshJobs(), refreshMemories()]); }
+async function refreshWorkbench() { await Promise.all([refreshJobs(), refreshMemories(), refreshVideos()]); }
+
+// ---- uploaded videos
+async function refreshVideos() {
+  let vids;
+  try { vids = (await call("GET", "videos")).videos; } catch (e) { return; }
+  $("vid-table").querySelector("tbody").innerHTML = vids.map((v) => `<tr>
+    <td><b>${esc(v.filename)}</b><div class="mono small muted">${esc(v.video)}</div></td>
+    <td class="small">${(v.size_bytes / 1048576).toFixed(1)} MB</td><td class="small">${ago(v.created_at)}</td>
+    <td>${v.persist ? '<span class="status st-pin">kept</span>' : '<span class="status st-cancelled">until used</span>'}</td>
+    <td class="actions"><button data-act="use" data-video="${esc(v.video)}">Use</button>
+      <button data-act="keep" data-asset="${v.asset_id}" data-persist="${v.persist ? 1 : 0}">${v.persist ? "Don't keep" : "Keep"}</button>
+      <button data-act="del" data-asset="${v.asset_id}" class="danger">Delete</button></td></tr>`).join("")
+    || '<tr><td colspan="5" class="hint">No uploaded videos.</td></tr>';
+}
+
+function uploadVideo(file, persist) {
+  // XMLHttpRequest for upload progress
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("persist", persist ? "true" : "false");
+    const x = new XMLHttpRequest();
+    x.open("POST", `${API}/videos`);
+    x.upload.onprogress = (e) => { if (e.lengthComputable)
+      $("construct-status").textContent = `Uploading ${file.name}: ${Math.round(100 * e.loaded / e.total)}% of ${(e.total / 1048576).toFixed(0)} MB`; };
+    x.onload = () => { let d = {}; try { d = JSON.parse(x.responseText); } catch (e) { /* not json */ }
+      x.status === 201 ? resolve(d) : reject(new Error(`upload: HTTP ${x.status} ${d.detail?.details || ""}`)); };
+    x.onerror = () => reject(new Error("upload failed"));
+    x.send(fd);
+  });
+}
 
 // times of a job: run (summed over attempts), queued (before the first start), total (created -> finished / now)
 function jobTimes(j) {
@@ -930,11 +968,19 @@ $("mem-delete").addEventListener("click", async () => {
 });
 $("construct-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const body = { video: $("c-video").value.trim(), force_rebuild: $("c-force").checked,
-                 processor_kwargs: { chunk_duration: parseFloat($("c-chunk").value) || 60 } };
+  const file = $("c-file").files[0];
+  if (!file && !$("c-video").value.trim()) return toast("Give a video path or upload a file", "err");
   $("c-submit").disabled = true;
-  $("construct-status").textContent = "Submitting… (a local file is fingerprinted first)";
   try {
+    if (file) {
+      const up = await uploadVideo(file, $("c-persist").checked);
+      $("c-video").value = up.video;
+      $("c-file").value = "";
+      refreshVideos();
+    }
+    const body = { video: $("c-video").value.trim(), force_rebuild: $("c-force").checked,
+                   processor_kwargs: { chunk_duration: parseFloat($("c-chunk").value) || 60 } };
+    $("construct-status").textContent = "Submitting… (a local file is fingerprinted first)";
     const r = await call("POST", "memory", body);
     if (r.status === "ready") {
       $("construct-status").innerHTML = `Already built — reused <a href="#" data-open="${esc(r.memory_id)}">${esc(r.memory_id)}</a>.`;
@@ -947,6 +993,21 @@ $("construct-form").addEventListener("submit", async (ev) => {
     refreshMemories();
   } catch (e) { $("construct-status").textContent = e.message; toast(e.message, "err"); }
   finally { $("c-submit").disabled = false; }
+});
+$("c-file").addEventListener("change", () => {
+  const f = $("c-file").files[0];
+  if (f) { $("c-video").value = ""; $("c-video").placeholder = `${f.name} (${(f.size / 1048576).toFixed(0)} MB, uploaded on Construct)`; }
+});
+$("vid-table").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-act]");
+  if (!b) return;
+  try {
+    if (b.dataset.act === "use") { $("c-video").value = b.dataset.video; $("c-video").scrollIntoView({ behavior: "smooth", block: "center" }); return; }
+    if (b.dataset.act === "keep") { await call("PATCH", `videos/${b.dataset.asset}`, { persist: b.dataset.persist !== "1" }); toast(b.dataset.persist === "1" ? "Will be deleted after use" : "Kept"); }
+    if (b.dataset.act === "del") { if (!confirm("Delete this uploaded video?")) return;
+      const r = await fetch(`${API}/videos/${b.dataset.asset}`, { method: "DELETE" }); if (!r.ok) throw new Error(`HTTP ${r.status}`); toast("Video deleted"); }
+  } catch (e) { toast(e.message, "err"); }
+  refreshVideos();
 });
 $("construct-status").addEventListener("click", (ev) => {
   const a = ev.target.closest("a[data-open]");

@@ -89,3 +89,29 @@ def test_ops_on_the_memory():
     ops = suggested_ops(q, {"anchors": [{"type": "entity", "entity": "ann"}], "target": "text"}, [(0, 10)],
                         "what does the sign say", ["EXIT 12", "EXIT 13"])
     assert [o["op"] for o in ops] == ["time_window", "entity", "ocr"]
+
+
+@pytest.mark.anyio
+async def test_rejected_request_is_not_retried_and_becomes_a_gap():
+    """A 4xx answer returns at once (not retried) and its caption counts as a gap; a 429 is retried."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from video_analyzer.memory.construct import is_deterministic_error
+    from video_analyzer.model_serving.openai_llm import LLM
+
+    class Status(Exception):
+        def __init__(self, code):
+            self.status_code = code
+
+    llm = LLM.__new__(LLM)
+    llm.model_name, llm.temperature, llm.timeout, llm.max_tokens, llm.enable_thinking, llm.max_retries = "m", 0, 1, 8, False, 3
+    llm.async_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(side_effect=Status(400)))))
+    out = await llm._async_remote_infer([{"role": "user", "content": "x"}])
+    assert llm.async_client.chat.completions.create.await_count == 1 and is_deterministic_error(out)
+
+    llm.async_client.chat.completions.create = AsyncMock(side_effect=Status(429))
+    llm.max_retries = 2
+    out = await llm._async_remote_infer([{"role": "user", "content": "x"}])
+    assert llm.async_client.chat.completions.create.await_count == 2 and not is_deterministic_error(out)
+    assert is_deterministic_error("Error occurred during frame extraction.")

@@ -165,7 +165,11 @@ label.inline input:not([type=checkbox]) { width: 90px; padding: 6px 8px; font-si
 .wb-summary { display: flex; flex-wrap: wrap; gap: 8px; }
 .wb-summary .chip.st-running b { color: #8fd8ff; } .wb-summary .chip.st-queued b { color: #e8cf8b; }
 .wb-summary .chip.st-failed b { color: #ff9c8f; } .wb-summary .chip.st-done b { color: var(--accent); }
-.construct-row { display: grid; grid-template-columns: minmax(0, 3fr) 160px auto auto; gap: 14px; align-items: end; }
+.construct-row { display: grid; grid-template-columns: minmax(0, 3fr) 150px auto auto auto; gap: 14px; align-items: end; }
+.video-pick { display: flex; gap: 8px; }
+.video-pick input { flex: 1; }
+.file-btn { display: inline-flex !important; flex-direction: row !important; align-items: center; padding: 0 13px; border: 1px solid #344258; border-radius: 7px; background: #192538; color: #dfe8f4 !important; font-size: 12px !important; cursor: pointer; white-space: nowrap; }
+.file-btn:hover { border-color: #58718d; }
 .construct-row label { display: flex; flex-direction: column; gap: 7px; font-size: 11px; color: #a8bdd2; }
 .construct-row label.inline { flex-direction: row; align-items: center; padding-bottom: 10px; }
 #construct-status { margin-top: 10px; min-height: 18px; }

@@ -243,7 +243,7 @@ curl -s http://localhost:8192/v1/jobs/<job_id>/events     # chunk captions so fa
 curl -s http://localhost:8192/v1/memory -H "Content-Type: application/json" -d '{"video": "/app/videos/match.mp4"}'
 ```
 
-The memory is built as a job and reused for the same video later. See the Memory APIs in the [API Reference](./api-reference.md); `examples/memory_mcqa_client.py` answers questions on memories.
+The memory is built as a job and reused for the same video later. See the Memory APIs in the [API Reference](./api-reference.md). `examples/memory_construct_client.py` builds and manages memories; `examples/memory_mcqa_client.py` answers questions on them.
 
 ### Video memory dashboard
 

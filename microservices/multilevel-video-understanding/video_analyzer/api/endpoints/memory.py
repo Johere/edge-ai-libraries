@@ -123,6 +123,9 @@ async def construct_memory(request: MemoryConstructRequest, backend: JobBackend 
             fp = await _cached_fingerprint(backend, video)
         memory_id = store.lookup(fp["video_hash"], cfg_fp) or F.make_memory_id(name, fp["video_hash"], cfg_fp)
         if store.is_complete(memory_id) and not request.force_rebuild:
+            old = (store.manifest(memory_id) or {}).get("video")
+            if subtitles is None and old != video and not (old and os.path.exists(old)):
+                store.update(memory_id, video=video)   # the first video is gone (e.g. a deleted upload)
             return JSONResponse(status_code=status.HTTP_200_OK, content=MemoryConstructResponse(
                 status="ready", memory_id=memory_id, overview=(store.manifest(memory_id) or {}).get("overview")).model_dump())
         job_id = await _active_job(backend, memory_id)

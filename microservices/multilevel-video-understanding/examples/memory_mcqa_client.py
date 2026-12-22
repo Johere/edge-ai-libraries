@@ -56,6 +56,9 @@ import memory_answer as MA            # examples/memory_answer.py: clip selectio
 W_BASE, W_SUB, W_ENTITY, W_INTERSECT = 1.0, 0.5, 0.3, 0.3
 W_OCR, W_TIME, W_OCC, W_REL, REL_WINDOW = 1.0, 10.0, 2.0, 0.5, 180.0
 CHANNELS = ("text", "video")
+# the graph part, scored by the service (POST .../query/graph-ops) with these weights per operator kind
+GRAPH_WEIGHTS = {"entity": W_ENTITY, "ocr": W_OCR, "time_window": W_TIME, "occurrence": W_OCC, "stretch": W_OCC,
+                 "order": W_REL}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -259,8 +262,11 @@ class MemoryService:
     def contract(self, memory_id: str, question: str, options: List[str]) -> Dict:
         return self._call("POST", f"/memory/{memory_id}/query/contract", json={"question": question, "options": options})
 
-    def ops(self, memory_id: str, ops: List[Dict]) -> Dict[str, Dict]:
-        return self._call("POST", f"/memory/{memory_id}/query/graph-ops", json={"ops": ops})["results"] if ops else {}
+    def graph_ops(self, memory_id: str, ops: List[Dict]) -> Dict[str, Any]:
+        """{results: {op id: {units, ...}}, scores: {unit: weighted sum}, resident_memory}"""
+        if not ops:
+            return {"results": {}, "scores": {}}
+        return self._call("POST", f"/memory/{memory_id}/query/graph-ops", json={"ops": ops, "weights": GRAPH_WEIGHTS})
 
     def index(self, memory_id: str) -> "MA.QIndex":
         return MA.QIndex(self._call("GET", f"/memory/{memory_id}/index"))
@@ -271,8 +277,9 @@ class MemoryService:
 # one question
 # ---------------------------------------------------------------------------------------------
 def fuse(svc: MemoryService, memory_id: str, store: UnitStore, embedder, c: Dict) -> Dict[str, Any]:
-    """Unit scores = similarity (question+options, sub-queries) + the operators, weighted as in the
-    validated configuration. -> {"scores": {unit_id: score}, "ops": [...]}"""
+    """Unit scores = embedding similarity (question+options, sub-queries; this client) + the graph
+    operators' scores (the service) + entity-anchor intersection (needs the anchor embedding: this client).
+    -> {"scores": {unit_id: score}, "ops": [...]}"""
     n = len(store.ids)
     pos = {u: i for i, u in enumerate(store.ids)}
     contract, emb = c.get("contract") or {}, c["embed"]
@@ -287,21 +294,24 @@ def fuse(svc: MemoryService, memory_id: str, store: UnitStore, embedder, c: Dict
         m[[pos[u] for u in units if u in pos]] = 1
         return m
 
-    first = svc.ops(memory_id, [{k: v for k, v in o.items()} for o in c["ops"]])
-    applied: List[Dict] = []
-    score = W_BASE * s_base
+    def graph(scores: Dict[str, float]) -> np.ndarray:
+        v = np.zeros(n)
+        for u, x in scores.items():
+            if u in pos:
+                v[pos[u]] = x
+        return v
+
+    first = svc.graph_ops(memory_id, c["ops"])
+    res = first["results"]
+    applied: List[Dict] = [{"op": k, "units": len(v["units"])} for k, v in res.items()]
+    score = W_BASE * s_base + graph(first["scores"])
     if s_subs:
         score += W_SUB * np.max(np.stack(s_subs), axis=0)
-    ent_ids = [a.get("entity") for a in contract.get("anchors", []) if f"entity:{a.get('entity')}" in first]
-    ent_masks = {eid: mask(first[f"entity:{eid}"]["units"]) for eid in set(ent_ids)}
-    for eid in ent_ids:                                   # one boost per anchor, as the dev repo does
-        score += W_ENTITY * ent_masks[eid]
-        if s_anchor is not None:
+    ent_ids = list(dict.fromkeys(a.get("entity") for a in contract.get("anchors", []) if f"entity:{a.get('entity')}" in res))
+    ent_masks = {eid: mask(res[f"entity:{eid}"]["units"]) for eid in ent_ids}
+    if s_anchor is not None:
+        for eid in ent_ids:                               # anchored entity where the anchor event also matches
             score += W_INTERSECT * ent_masks[eid] * (s_anchor > 1.0)
-        applied.append({"op": "entity", "entity": eid, "units": int(ent_masks[eid].sum())})
-    if "ocr" in first and first["ocr"]["units"]:
-        score += W_OCR * mask(first["ocr"]["units"])
-        applied.append({"op": "ocr", "events": first["ocr"].get("events", [])[:10]})
 
     # constraints relative to the anchor (need the client's anchor scores)
     cons = contract.get("constraint", "none")
@@ -321,13 +331,9 @@ def fuse(svc: MemoryService, memory_id: str, store: UnitStore, embedder, c: Dict
         second.append({"id": "constraint", "op": "order", "anchor_unit": anchor_units[0], "relation": cons,
                        "window_s": REL_WINDOW})
     if second:
-        res = svc.ops(memory_id, second)["constraint"]
-        if res["units"]:
-            score += (W_OCC if cons in ("first", "last", "nth") else W_REL) * mask(res["units"])
-            applied.append({"op": second[0]["op"], "constraint": cons, "units": res["units"][:6]})
-    if "time" in first:
-        score += W_TIME * mask(first["time"]["units"])
-        applied.append({"op": "time", "units": len(first["time"]["units"])})
+        r2 = svc.graph_ops(memory_id, second)
+        score += graph(r2["scores"])
+        applied.append({"op": second[0]["op"], "constraint": cons, "units": r2["results"]["constraint"]["units"][:6]})
     return {"scores": {u: float(s) for u, s in zip(store.ids, score)}, "ops": applied}
 
 

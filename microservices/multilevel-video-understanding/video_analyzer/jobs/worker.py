@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 from video_analyzer.core.settings import settings
 from video_analyzer.jobs.backend import QUEUE_NAME, JobBackend
 from video_analyzer.jobs.context import install_job_log_handler
+from video_analyzer.jobs.schemas import JobStatus
 from video_analyzer.jobs.tasks import run_memory_construct_job, run_summary_job
 from video_analyzer.utils.logger import logger
 
@@ -78,8 +79,20 @@ async def cleanup_memories(backend: JobBackend) -> list:
                                    max_days=settings.MEMORY_RETAIN_MAX_DAYS, skip=building)
 
 
+async def cleanup_videos(backend: JobBackend) -> list:
+    """Uploads without persist that no queued or running job uses, older than VIDEO_ASSET_TTL_H."""
+    from video_analyzer.utils.video_assets import AssetStore
+
+    in_use = []
+    for status in (JobStatus.QUEUED, JobStatus.RUNNING):
+        jobs, _ = await backend.store.list(status=status, limit=500)
+        for j in jobs:
+            in_use.append((await backend.store.get_request(j.job_id) or {}).get("video"))
+    return await asyncio.to_thread(AssetStore().cleanup, settings.VIDEO_ASSET_TTL_H, [p for p in in_use if p])
+
+
 async def _recovery_loop(backend: JobBackend) -> None:
-    last_cleanup = 0.0
+    last_cleanup = last_video_cleanup = 0.0
     while True:
         try:
             await recover_orphaned_jobs(backend)
@@ -91,6 +104,12 @@ async def _recovery_loop(backend: JobBackend) -> None:
                 await cleanup_memories(backend)
             except Exception as e:
                 logger.warning("Memory cleanup failed: %s", e)
+        if time.time() - last_video_cleanup > 3600:
+            last_video_cleanup = time.time()
+            try:
+                await cleanup_videos(backend)
+            except Exception as e:
+                logger.warning("Video cleanup failed: %s", e)
         await asyncio.sleep(settings.JOB_HEARTBEAT_S * _STALE_AFTER_S_FACTOR)
 
 

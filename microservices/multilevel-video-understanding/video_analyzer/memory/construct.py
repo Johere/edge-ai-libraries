@@ -34,6 +34,10 @@ from video_analyzer.utils.logger import logger
 LOCK_TTL_S = 120
 STAGES = ("caption", "phase1", "phase2", "phase3")
 CAPTION_RETRY_DELAYS_S = (10, 60)
+# caption errors that come back on every try (the chunk itself cannot be captioned)
+DETERMINISTIC_CAPTION_ERRORS = ("Error occurred during frame extraction", "Error: Empty frame input",
+                                "Error: request rejected")
+GAP_TEXT = "(no caption: this part of the video could not be captioned)"
 SUBTITLES_FILE = "subtitles.json"       # parsed subtitles of a text-only memory (written by the API)
 
 
@@ -127,12 +131,14 @@ async def construct_body(handle: JobHandle) -> Dict[str, Any]:
         overview = (store.read_json(memory_id, "okf/.okf_state.json") or {}).get("overview", "")
         store.update(memory_id, complete=True, completed_at=time.time(), last_access=time.time(), overview=overview,
                      bundle={k: v for k, v in meta["bundle"].items() if k != "lint"},
-                     usage=meta.get("usage"), build_seconds=meta.get("seconds"),
+                     usage=meta.get("usage"), build_seconds=round((await handle.store.get(handle.job_id)).run_seconds, 1),
                      size_bytes=store.size_bytes(memory_id))
         if settings.MEMORY_AUTO_CLEANUP:
             await asyncio.to_thread(store.cleanup, max_count=settings.MEMORY_RETAIN_MAX_COUNT,
                                     max_days=settings.MEMORY_RETAIN_MAX_DAYS, skip=[memory_id])
-        return {"memory_id": memory_id, "reused": False, "overview": overview, "captions": len(records), **meta["bundle"]}
+        gaps = (store.manifest(memory_id) or {}).get("caption_gaps") or []
+        return {"memory_id": memory_id, "reused": False, "overview": overview, "captions": len(records),
+                "caption_gaps": len(gaps), **meta["bundle"]}
     finally:
         if lock_task is not None:
             lock_task.cancel()
@@ -201,25 +207,43 @@ async def _captions(handle: JobHandle, store: MemoryStore, memory_id: str, profi
     def failed() -> List[Any]:
         return [c for c in summarizer.chunklist_dict[0] if not c.desc or str(c.desc).startswith("Error")]
 
-    # a memory never misses a chunk: failed captions get more tries, then the job fails and
-    # a resume requests only the missing ones (the others are in captions.jsonl)
+    # transient failures (endpoint down, timeouts) get more tries, then the job fails and a resume
+    # requests only the missing captions (the others are in captions.jsonl). A chunk that cannot be
+    # captioned at all (no decodable frames, request rejected) is left as a gap: retrying cannot help.
     for delay in CAPTION_RETRY_DELAYS_S:
-        if not failed():
+        transient = [c for c in failed() if not is_deterministic_error(c.desc)]
+        if not transient:
             break
-        logger.warning("Retrying %d failed chunk captions in %ds", len(failed()), delay)
+        logger.warning("Retrying %d failed chunk captions in %ds", len(transient), delay)
         await asyncio.sleep(delay)
-        await asyncio.gather(*(summarizer._caption_micro_chunk(c) for c in failed()))
-    if failed():
-        raise RuntimeError(f"{len(failed())} of {len(summarizer.chunklist_dict[0])} chunk captions failed; "
+        await asyncio.gather(*(summarizer._caption_micro_chunk(c) for c in transient))
+    chunks = summarizer.chunklist_dict[0]
+    transient = [c for c in failed() if not is_deterministic_error(c.desc)]
+    if transient:
+        raise RuntimeError(f"{len(transient)} of {len(chunks)} chunk captions failed; "
                            "check the VLM endpoint and resume the job")
-    await handle.finish_stage("caption")
+    gaps = [{"chunk_id": c.id, "start": c.time_st, "end": c.time_end, "reason": str(c.desc or "empty caption")}
+            for c in failed()]
+    if len(gaps) == len(chunks):
+        raise RuntimeError(f"No chunk could be captioned ({gaps[0]['reason']})")
+    if gaps:
+        msg = (f"{len(gaps)} of {len(chunks)} chunks could not be captioned and are left as gaps: "
+               + ", ".join(f"{g['start']:.0f}-{g['end']:.0f}s" for g in gaps[:10]))
+        logger.warning(msg)
+        await handle.emit(JobEventType.LOG, {"level": "WARNING", "msg": msg})
+    await handle.finish_stage("caption", gaps=len(gaps))
 
-    records = [{"chunk_id": c.id, "start": c.time_st, "end": c.time_end, "text": c.desc}
-               for c in summarizer.chunklist_dict[0]]
+    gap_ids = {g["chunk_id"] for g in gaps}
+    records = [{"chunk_id": c.id, "start": c.time_st, "end": c.time_end,
+                "text": GAP_TEXT if c.id in gap_ids else c.desc} for c in chunks]
     stages = (store.manifest(memory_id) or {}).get("stages", {})
-    store.update(memory_id, video_duration=summarizer.length,
-                 stages=stages | {"caption": {"chunks": len(records), "reused": counts["reused"]}})
+    store.update(memory_id, video_duration=summarizer.length, caption_gaps=gaps,
+                 stages=stages | {"caption": {"chunks": len(records), "reused": counts["reused"], "gaps": len(gaps)}})
     return records
+
+
+def is_deterministic_error(caption: Optional[str]) -> bool:
+    return bool(caption) and str(caption).startswith(DETERMINISTIC_CAPTION_ERRORS)
 
 
 async def _subtitle_captions(handle: JobHandle, store: MemoryStore, memory_id: str, subtitles: List[Dict[str, Any]],

@@ -83,7 +83,7 @@
           <tr><td>PATCH · DELETE</td><td>/v1/memory/{id}</td><td>Pin · delete (DELETE /v1/memory?confirm=true clears many)</td></tr>
           <tr class="step-row"><td>GET</td><td>/v1/memory/{id}/units</td><td><b>1</b> 20 s units with text and frame times — what a client embeds (text + video vectors)</td></tr>
           <tr class="step-row"><td>POST</td><td>/v1/memory/{id}/query/contract</td><td><b>2</b> Question → evidence contract: target, anchors (cast entities, events, on-screen text), constraint, sub-queries, operators</td></tr>
-          <tr class="step-row"><td>POST</td><td>/v1/memory/{id}/query/graph-ops</td><td><b>3</b> Typed graph operators on the memory (entity, ocr, time_window, occurrence, stretch, order, intersect) → matching units</td></tr>
+          <tr class="step-row"><td>POST</td><td>/v1/memory/{id}/query/graph-ops</td><td><b>3</b> Typed graph operators on the memory (entity, ocr, time_window, occurrence, stretch, order, intersect) → matching units, a score per unit, and the resident memory map</td></tr>
         </tbody>
       </table>
       <p class="hint">Type a question (and optionally its answer) to see steps 1–3 on this memory: each request, its response, and the
@@ -112,10 +112,12 @@
     <div class="section-heading"><div><span class="eyebrow">CONSTRUCT</span><h2>Build or reuse a memory</h2></div>
       <span class="muted">POST /v1/memory · a video seen before is reused, not rebuilt</span></div>
     <form id="construct-form" class="construct-row">
-      <label>Video <span class="muted">path or URL as the service sees it (under VIDEO_ALLOWED_PATHS)</span>
-        <input id="c-video" required placeholder="/app/videos/match.mp4" spellcheck="false"></label>
+      <label>Video <span class="muted">path or URL as the service sees it — or upload a file</span>
+        <span class="video-pick"><input id="c-video" placeholder="/app/videos/match.mp4" spellcheck="false">
+          <label class="file-btn">Upload…<input id="c-file" type="file" accept="video/*" hidden></label></span></label>
       <label>chunk_duration (s)<input id="c-chunk" type="number" min="5" step="1" value="60"></label>
       <label class="inline"><input id="c-force" type="checkbox"> force_rebuild</label>
+      <label class="inline" title="Uploaded files are deleted once the memory is built, unless kept"><input id="c-persist" type="checkbox"> keep upload</label>
       <button class="primary" type="submit" id="c-submit">Construct</button>
     </form>
     <div id="construct-status" class="hint" role="status"></div>
@@ -131,6 +133,13 @@
         <button id="job-refresh" title="Refresh now">⟳</button></div></div>
     <div id="jobs"></div>
     <div class="list-foot"><span id="jobs-status" class="hint" role="status"></span><button id="jobs-more" hidden>Load more</button></div>
+  </section>
+
+  <section class="panel inspector-section">
+    <div class="section-heading"><div><span class="eyebrow">VIDEOS</span><h2>Uploaded videos</h2></div>
+      <span class="muted">POST /v1/videos · without “keep”, a video is deleted once a job using it completed</span></div>
+    <div class="table-wrap"><table class="grid" id="vid-table">
+      <thead><tr><th>File</th><th>Size</th><th>Uploaded</th><th>Kept</th><th></th></tr></thead><tbody></tbody></table></div>
   </section>
 
   <section class="panel inspector-section">

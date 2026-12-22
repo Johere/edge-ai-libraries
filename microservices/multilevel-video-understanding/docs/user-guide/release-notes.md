@@ -10,6 +10,7 @@
 - **Memory query APIs**: index a question against a memory (evidence contract, graph operators); `examples/memory_mcqa_client.py` is a complete question-answering client.
 - **Async jobs** (`/v1/jobs`, `/v1/summary/jobs`): progress, live chunk captions (polling or Server-Sent Events), cancel and resume.
 - **Video memory dashboard** (`/dashboard/`).
+- **Video upload** (`/v1/videos`): upload videos to the service, kept or deleted after use.
 - Chunking parameters can be set per request.
 
 **Fixed**:

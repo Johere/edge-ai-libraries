@@ -10,6 +10,15 @@ from video_analyzer.core.settings import settings
 from video_analyzer.utils.logger import logger
 
 
+
+REJECTED_PREFIX = "Error: request rejected by the model server"
+
+
+def _rejected(e: Exception) -> bool:
+    """A 4xx answer (but timeout, conflict, rate limit) rejects the request itself: retrying cannot help."""
+    code = getattr(e, "status_code", None)
+    return isinstance(code, int) and 400 <= code < 500 and code not in (408, 409, 429)
+
 class LLM:
     """
     Language model for text processing with concurrent processing support.
@@ -155,6 +164,8 @@ class LLM:
                 # type and HTTP status only: the error body can echo the request (frames)
                 logger.warning("API call failed (attempt %s): %s %s", retry_count + 1,
                                type(e).__name__, getattr(e, "status_code", ""))
+                if _rejected(e):
+                    return f"{REJECTED_PREFIX} (HTTP {e.status_code})"
                 retry_count += 1
                 if retry_count >= self.max_retries:
                     error_msg = "Error: API call failed after configured retries."
@@ -205,6 +216,8 @@ class LLM:
             except Exception as e:
                 logger.warning("Async API call failed (attempt %s): %s %s", retry_count + 1,
                                type(e).__name__, getattr(e, "status_code", ""))
+                if _rejected(e):
+                    return f"{REJECTED_PREFIX} (HTTP {e.status_code})"
                 retry_count += 1
                 if retry_count >= self.max_retries:
                     error_msg = "Error: API call failed after configured retries."

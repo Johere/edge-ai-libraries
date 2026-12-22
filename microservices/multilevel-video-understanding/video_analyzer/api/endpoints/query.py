@@ -23,7 +23,7 @@ from video_analyzer.memory import fingerprint as F
 from video_analyzer.memory.construct import memory_store
 from video_analyzer.memory.okf.client import OkfClient
 from video_analyzer.memory.query import contract as C
-from video_analyzer.memory.query.graph_ops import OpError, evaluate, suggested_ops
+from video_analyzer.memory.query.graph_ops import RESIDENT_MEMORY_CHARS, OpError, evaluate, score_units, suggested_ops
 from video_analyzer.memory.query.qindex import QIndex, span_times, split_stem, unit_text
 from video_analyzer.schemas.summarization import ErrorResponse
 
@@ -99,11 +99,17 @@ class ContractResponse(BaseModel):
 
 
 class GraphOpsRequest(BaseModel):
-    ops: List[Dict[str, Any]] = Field(..., description="Typed graph operators, each {id?, op, ...}; see the API reference")
+    ops: List[Dict[str, Any]] = Field(..., description="Typed graph operators, each {id?, op, weight?, ...}; see the API reference")
+    weights: Optional[Dict[str, float]] = Field(None, description="Weight per operator kind for `scores` (defaults: "
+                                                "time_window 10, entity 0.3, ocr 1, occurrence 2, stretch 2, order 0.5, intersect 0.3)")
 
 
 class GraphOpsResponse(BaseModel):
     results: Dict[str, Dict[str, Any]] = Field(..., description="op id (or its index) -> {units, ...}")
+    scores: Dict[str, float] = Field(default_factory=dict, description="unit id -> weighted sum of the operators selecting it "
+                                     "(units not listed score 0); a client may add its own embedding scores")
+    resident_memory: str = Field("", description="The memory map an answer prompt carries for every question: "
+                                 "overview, scene timeline and cast")
 
 
 # --------------------------------------------------------------------------- endpoints
@@ -145,4 +151,5 @@ async def query_graph_ops(request: GraphOpsRequest, memory_id: str = MemoryIdPat
             results[str(op.get("id", i))] = evaluate(q, op)
         except (OpError, KeyError, TypeError, ValueError) as e:
             raise _error(status.HTTP_400_BAD_REQUEST, "Invalid operator", f"op {op.get('id', i)}: {e}")
-    return GraphOpsResponse(results=results)
+    return GraphOpsResponse(results=results, scores=score_units(request.ops, results, request.weights),
+                            resident_memory=q.map_text(RESIDENT_MEMORY_CHARS))

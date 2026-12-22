@@ -123,5 +123,7 @@ class Settings(BaseSettings):
     MEMORY_STAGE_WEIGHTS: Dict[str, float] = {"caption": 0.6, "phase1": 0.05, "phase2": 0.25, "phase3": 0.1}
     MEMORY_IMPORT_MAX_MB: float = 20                # Max size of an imported memory state (POST /v1/memory/import)
     DASHBOARD_ENABLED: bool = True                  # Serve the video memory dashboard at /dashboard/
+    VIDEO_UPLOAD_MAX_MB: int = 20480                # Max size of a video uploaded with POST /v1/videos
+    VIDEO_ASSET_TTL_H: float = 24                   # Uploads without persist left unused (or by a failed job) are deleted after this
 
 settings = Settings()
