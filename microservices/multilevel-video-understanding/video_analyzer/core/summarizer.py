@@ -20,11 +20,19 @@ from video_analyzer.core.settings import settings
 from video_analyzer.prompts.prompt_builder import assign_global_prompt, assign_macro_prompt, assign_local_prompt, assign_t_minus_prompt
 from video_analyzer.schemas.summarization import SUMMARIZATION_METHOD_TYPE
 from video_analyzer.model_serving import LLM, VLM
+from video_analyzer.model_serving.openai_llm import REJECTED_PREFIX
 from video_analyzer.utils.summarization_utils import remove_brackets, uniform_sample, warn_unused_kwargs, redact_base64
 from video_analyzer.utils.logger import logger
 from video_analyzer.utils.file_utils import robust_video_reader
 from video_analyzer.utils.subtitle_utils import load_subtitles, extract_subtitles_for_chunk
 from video_analyzer.schemas.summarization import TASKNAME
+
+
+AUTO_LEVELS_MARGIN_TOKENS = 256    # chat template and token count estimate slack
+AUTO_LEVELS_MAX_SUBTITLE_RATIO = 0.8   # with global_with_subtitles: max share of the model context for the subtitles
+AUTO_LEVELS_HEADER_TOKENS = 32      # timestamp header and separator of a summary in a prompt
+AUTO_LEVELS_MAX_RETRIES = 2         # re-plans of a level the model server rejected (usually too long)
+MACRO_SEPARATOR = "\n>|<\n"
 
 
 class VideoSummarizer:
@@ -44,12 +52,13 @@ class VideoSummarizer:
         user_prompt: Optional[str] = None,
         video_subtitles: Optional[Dict[str, str]] = None,
         method: Optional[str] = settings.DEFAULT_SUMMARIZATION_METHOD,
-        levels: Optional[int] = settings.DEFAULT_LEVELS,
-        level_sizes: Optional[list[int]] = settings.DEFAULT_LEVEL_SIZES,
+        levels: Optional[int | str] = settings.DEFAULT_LEVELS,
+        level_sizes: Optional[list[int]] = None,
         chunking_method: Optional[str] = settings.DEFAULT_VIDEO_CHUNKING_METHOD,
         process_fps: Optional[float] = settings.DEFAULT_PROCESS_FPS,
         task: Optional[str] = TASKNAME.SUMMARY.value,
         chunk_duration: Optional[float] = None,
+        global_with_subtitles: Optional[bool] = True,
         initial_pen: Optional[float] = None,
         max_iteration: Optional[int] = None,
         max_frame_size: Optional[int] = None,
@@ -78,11 +87,16 @@ class VideoSummarizer:
                              - Inline SRT text for short videos: {"text": str}
                              - Base64+gzip SRT payload for long videos: {"b64gzip": str}
             method: Summarization method, choices: [SIMPLE, USE_VLM_T-1, USE_LLM_T-1, USE_ALL_T-1]
-            levels: total levels for hierarchical summarization
+            levels: total levels for hierarchical summarization, or "auto": after the chunks are captioned,
+                    each level groups as many chunks as fit in the model context (fewest model calls)
             level_sizes: chunk group size for each level, -1 means using single group at the level.
+                         Default: settings.DEFAULT_LEVEL_SIZES; ignored when levels is "auto".
             chunking_method: video chunking algorithm, choices: [pelt, uniform]
             process_fps: Extract frames at process_fps for input video
             chunk_duration: uniform chunking only, seconds per chunk (default: UNIFORM_CHUNK_CONFIG)
+            global_with_subtitles: the global summary prompt carries the subtitles of the whole video (more
+                             accurate); False: it is made from the summaries below it only. With auto levels,
+                             subtitles too long for the model context are rejected (413) unless this is False
             initial_pen, max_iteration, max_frame_size, sample_fps, min_avg_duration, max_avg_duration,
             min_chunk_duration: pelt chunking only, same meaning as in video_chunking.PeltChunking
                              (defaults: PELT_CHUNK_CONFIG)
@@ -96,17 +110,22 @@ class VideoSummarizer:
         logger.info("Start video understanding")
 
         # Multi-level configurations
+        self.auto_levels = (levels == "auto")
+        if self.auto_levels and level_sizes is not None:
+            logger.warning(f"levels is 'auto', ignoring level_sizes: {level_sizes}")
+        level_sizes = settings.DEFAULT_LEVEL_SIZES if level_sizes is None else level_sizes
         self.total_levels = levels
         self.level_sizes = level_sizes
-        if not isinstance(self.total_levels, int) or self.total_levels < 1:
+        if not self.auto_levels and (not isinstance(self.total_levels, int) or isinstance(self.total_levels, bool)
+                                     or self.total_levels < 1):
             raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=ErrorResponse(
                         error_message=f"Summarization failed!",
-                        details=f"Invalid levels is specified, levels must be integer and at least 1, got: {self.total_levels}"
+                        details=f"Invalid levels is specified, levels must be 'auto' or integer and at least 1, got: {self.total_levels}"
                     ).model_dump()
                 )
-        if not len(self.level_sizes) == self.total_levels:
+        if not self.auto_levels and not len(self.level_sizes) == self.total_levels:
             raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=ErrorResponse(
@@ -115,13 +134,25 @@ class VideoSummarizer:
                                 f"should match with total levels: {self.total_levels}"
                     ).model_dump()
                 )
-        logger.info(f"Multi-level config: levels={self.total_levels}, level_sizes={self.level_sizes}")
+        logger.info(f"Multi-level config: levels={self.total_levels}"
+                    + ("" if self.auto_levels else f", level_sizes={self.level_sizes}"))
 
         # Parse processor_kwargs from user's request
         self.chunking_method = chunking_method
         self.process_fps = process_fps
         self.on_event = on_event
         self._prefilled_ids: Set[int] = set()
+        self._levels_without_subtitles: Set[int] = set()     # their prompts leave out the subtitles
+        self.captions_done = 0                                # level-0 chunks captioned by this summarizer
+        if not isinstance(global_with_subtitles, bool):
+            raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=ErrorResponse(
+                        error_message=f"Summarization failed!",
+                        details=f"Invalid global_with_subtitles is specified, must be true or false: ({global_with_subtitles})"
+                    ).model_dump()
+                )
+        self.global_with_subtitles = global_with_subtitles
 
         # Chunking parameters of this request; unset ones fall back to settings. These are copies:
         # the shared settings are never modified, so concurrent summarizers cannot affect each other.
@@ -221,9 +252,9 @@ class VideoSummarizer:
         if self.total_levels == 1:
             logger.warning("Received only 1 level in configuration, will be degraded to a generic single level video summarization method that only"
                         "uses extracted frames to summarize over the overall video contents...")
-            level_sizes = [-1] # single group for the only level
+            level_sizes = self.level_sizes = [-1] # single group for the only level
             
-        if level_sizes[0] == -1:
+        if not self.auto_levels and level_sizes[0] == -1:
             # Reset chunk duration to cover the full video
             self.uniform_config.chunk_duration = self.length + 1
             self.chunking_method = UniformChunking.METHOD_NAME
@@ -287,19 +318,46 @@ class VideoSummarizer:
             base_url=vlm_base_url,
             remove_thinking=settings.VLM_REMOVE_THINKING
         )
+        if self.auto_levels:
+            self.context_len, source = self.llm.context_len()
+            logger.info(f"Auto levels: model context {self.context_len} tokens ({source})")
 
         # Create chunks from the video
         self.chunking()
 
     def chunking(self) -> None:
         """
-        Create hierarchical chunks from the video.
+        Create hierarchical chunks from the video. With auto levels only level 0 is created here,
+        the upper levels follow from the chunk captions (see `_summarize_auto`).
         """
+        self._build_level0()
 
-        # Start processing fro level-0
-        level = 0
+        if self.auto_levels:
+            if len(self.chunklist_dict[0]) <= 1 and not self.caption_only:
+                # The video fits in one chunk: a single inference (caption-only chunks are no inference)
+                self.total_levels, self.level_sizes, self.rootLevel = 1, [-1], 0
+            else:
+                self.total_levels, self.level_sizes, self.rootLevel = None, [1], None
+            logger.debug("Chunking complete")
+            return
 
-        # Create micro chunks based on segments or subtitles (caption-only mode)
+        # Create macro chunks by grouping every N micro chunks
+        level = 1
+        while level < (self.total_levels - 1):
+            self._build_macro_level(level, self.level_sizes[level])
+            level += 1
+
+        if self.total_levels > 1:
+            self._build_root(level)
+            if not self.global_with_subtitles:
+                self._levels_without_subtitles.add(level)
+        else:
+            # only single level
+            self.rootLevel = 0
+        logger.debug("Chunking complete")
+
+    def _build_level0(self) -> None:
+        """Create micro chunks based on segments or subtitles (caption-only mode)."""
         if self.caption_only:
             # Caption-only mode: create chunks from subtitle timestamps
             logger.info("Creating chunks from subtitles (caption-only mode)")
@@ -315,7 +373,7 @@ class VideoSummarizer:
                 listMicroChunk.append(micro_chunk)
                 self.chunk_dict[(micro_chunk.level, micro_chunk.id)] = micro_chunk
             logger.info("Created chunks from subtitles")
-            chunk_level0_fps = 1.0
+            self.chunk_level0_fps = 1.0
         else:
             # Normal video mode: use video chunker
             listMicroChunk = []
@@ -332,55 +390,50 @@ class VideoSummarizer:
                         continue
                 listMicroChunk.append(micro_chunk)
                 self.chunk_dict[(micro_chunk.level, micro_chunk.id)] = micro_chunk
-            chunk_level0_fps = listMicroChunk[0].fps if listMicroChunk else 1.0
+            self.chunk_level0_fps = listMicroChunk[0].fps if listMicroChunk else 1.0
 
-        self.chunklist_dict[level] = listMicroChunk
-        
-        # Start processing next level of chunks
-        level += 1
-        
-        # Create macro chunks by grouping every N micro chunks
-        while level < (self.total_levels - 1):
-            listPreChunk = self.chunklist_dict[level - 1]
-            num_subchunk = self.level_sizes[level]
-            
-            numMacroChunk = math.ceil(len(listPreChunk) / num_subchunk)
-            listMacroChunk = []
-            for i in range(numMacroChunk):
-                chunk = MacroChunkMeta()
-                chunk.fps = chunk_level0_fps
-                chunk.time_st = listPreChunk[i * num_subchunk].time_st
-                chunk.time_end = listPreChunk[min((i + 1) * num_subchunk, len(listPreChunk)) - 1].time_end
-                chunk.desc = ""
-                chunk.num_subchunk = num_subchunk
-                chunk.chunk_list = listPreChunk[i * num_subchunk: min((i + 1) * num_subchunk, len(listPreChunk))]
-                chunk.id = i
-                chunk.level = level
-                self.chunk_dict[(chunk.level, chunk.id)] = chunk
-                listMacroChunk.append(chunk)
+        self.chunklist_dict[0] = listMicroChunk
 
-            self.chunklist_dict[level] = listMacroChunk
-            level += 1
-
-        if self.total_levels > 1:
-            # Create root chunk containing all macro chunks
+    def _build_macro_level(self, level: int, num_subchunk: int) -> None:
+        """Create the chunks of `level` by grouping every `num_subchunk` chunks of the level below."""
+        listPreChunk = self.chunklist_dict[level - 1]
+        numMacroChunk = math.ceil(len(listPreChunk) / num_subchunk)
+        listMacroChunk = []
+        for i in range(numMacroChunk):
             chunk = MacroChunkMeta()
-            chunk.fps = chunk_level0_fps
-            chunk.time_st = 0
-            chunk.time_end = self.chunklist_dict[level - 1][-1].time_end
+            chunk.fps = self.chunk_level0_fps
+            chunk.time_st = listPreChunk[i * num_subchunk].time_st
+            chunk.time_end = listPreChunk[min((i + 1) * num_subchunk, len(listPreChunk)) - 1].time_end
             chunk.desc = ""
-            chunk.num_subchunk = len(self.chunklist_dict[level - 1])
-            chunk.chunk_list = self.chunklist_dict[level - 1]
-            chunk.id = 0
+            chunk.num_subchunk = num_subchunk
+            chunk.chunk_list = listPreChunk[i * num_subchunk: min((i + 1) * num_subchunk, len(listPreChunk))]
+            chunk.id = i
             chunk.level = level
             self.chunk_dict[(chunk.level, chunk.id)] = chunk
-            self.rootChunk = chunk
-            self.rootLevel = level
-        else:
-            # only single level
-            self.rootLevel = 0
-        logger.debug("Chunking complete")
-    
+            listMacroChunk.append(chunk)
+
+        self.chunklist_dict[level] = listMacroChunk
+
+    def _build_root(self, level: int) -> None:
+        """Create the root chunk at `level`, containing all chunks of the level below."""
+        chunk = MacroChunkMeta()
+        chunk.fps = self.chunk_level0_fps
+        chunk.time_st = 0
+        chunk.time_end = self.chunklist_dict[level - 1][-1].time_end
+        chunk.desc = ""
+        chunk.num_subchunk = len(self.chunklist_dict[level - 1])
+        chunk.chunk_list = self.chunklist_dict[level - 1]
+        chunk.id = 0
+        chunk.level = level
+        self.chunk_dict[(chunk.level, chunk.id)] = chunk
+        self.chunklist_dict[level] = [chunk]
+        self.rootChunk = chunk
+        self.rootLevel = level
+
+    def _drop_level(self, level: int) -> None:
+        for chunk in self.chunklist_dict.pop(level, []):
+            self.chunk_dict.pop((chunk.level, chunk.id), None)
+
     @property
     def chunking_params(self) -> Dict[str, Any]:
         """The chunking parameters actually used for this video."""
@@ -422,6 +475,7 @@ class VideoSummarizer:
 
     async def _caption_micro_chunk(self, chunk: MicroChunkMeta) -> None:
         await self.summarize_micro_chunk(chunk)
+        self.captions_done += 1
         await self._emit("chunk_caption", {"chunk_id": chunk.id, "start": chunk.time_st,
                                            "end": chunk.time_end, "text": chunk.desc})
 
@@ -510,38 +564,39 @@ class VideoSummarizer:
                 response = {
                     "summary": single_summary,
                     "video_duration": self.length,
-                    "usage": token_usage
+                    "usage": token_usage,
+                    "levels": 1,
+                    "level_sizes": [-1],
                 }
                 return job_id, response
             
+            if self.auto_levels:
+                # Before any inference: the budgets, and whether the subtitles fit at all
+                await self._plan_auto_budgets()
+
             # Process micro chunks (level 0)
             logger.debug("Processing level 0 (micro chunks)")
             await self.caption_micro_chunks()
 
-            # Process macro chunks (level > 0)
-            if self.rootLevel > 1:
-                await self._emit("stage_started", {"stage": "macro", "total": sum(
-                    len(self.chunklist_dict[level]) for level in range(1, self.rootLevel))})
-            for level in range(1, self.rootLevel):
-                logger.debug(f"Processing level {level} (macro chunks)")
-                chunk_list = self.chunklist_dict[level]
+            if self.auto_levels:
+                # Macro levels and the global summary, planned from the captions
+                await self._summarize_auto()
+            else:
+                # Process macro chunks (level > 0)
+                if self.rootLevel > 1:
+                    await self._emit("stage_started", {"stage": "macro", "total": sum(
+                        len(self.chunklist_dict[level]) for level in range(1, self.rootLevel))})
+                for level in range(1, self.rootLevel):
+                    logger.debug(f"Processing level {level} (macro chunks)")
+                    await self._summarize_level(level)
+                if self.rootLevel > 1:
+                    await self._emit("stage_finished", {"stage": "macro"})
 
-                if self.use_concurrent and not self.use_t_minus_1_for_llm:
-                    logger.debug("[Macro level-{level}] Using concurrent processing")
-                    async_tasks = [self._summarize_macro(chunk) for chunk in chunk_list]
-                    await asyncio.gather(*async_tasks, return_exceptions=False)
-                else:
-                    logger.debug(f"[Macro level-{level}] Using sequential processing")
-                    for chunk in chunk_list:
-                        await self._summarize_macro(chunk)
-            if self.rootLevel > 1:
-                await self._emit("stage_finished", {"stage": "macro"})
-
-            # Process root chunks (top level)
-            logger.debug(f"Processing level {self.rootLevel} (top level)")
-            await self._emit("stage_started", {"stage": "global", "total": 1})
-            await self._summarize_macro(self.rootChunk)
-            await self._emit("stage_finished", {"stage": "global"})
+                # Process root chunks (top level)
+                logger.debug(f"Processing level {self.rootLevel} (top level)")
+                await self._emit("stage_started", {"stage": "global", "total": 1})
+                await self._summarize_macro(self.rootChunk)
+                await self._emit("stage_finished", {"stage": "global"})
 
             # Get the final summary of this video
             summary = self.rootChunk.desc
@@ -571,7 +626,9 @@ class VideoSummarizer:
             response = {
                 "summary": summary,
                 "video_duration": self.length,
-                "usage": token_usage
+                "usage": token_usage,
+                "levels": self.rootLevel + 1,
+                "level_sizes": list(self.level_sizes),
             }
 
             return job_id, response
@@ -623,6 +680,138 @@ class VideoSummarizer:
                     details=f"{details}\n\nDebug traceback:\n{relevant_traceback}"
                 ).model_dump()
             )
+
+    async def _summarize_level(self, level: int) -> None:
+        """Summarize the macro chunks of one level."""
+        chunk_list = self.chunklist_dict[level]
+        if self.use_concurrent and not self.use_t_minus_1_for_llm:
+            logger.debug(f"[Macro level-{level}] Using concurrent processing")
+            async_tasks = [self._summarize_macro(chunk) for chunk in chunk_list]
+            await asyncio.gather(*async_tasks, return_exceptions=False)
+        else:
+            logger.debug(f"[Macro level-{level}] Using sequential processing")
+            for chunk in chunk_list:
+                await self._summarize_macro(chunk)
+
+    async def _plan_auto_budgets(self) -> None:
+        """Token budgets of the macro and global prompts, and the subtitle tokens of each level-0 chunk.
+        With global_with_subtitles, the global prompt carries the subtitles of the whole video next to the
+        summaries: subtitles taking too much of the model context are rejected before any inference."""
+        max_tokens = settings.DEFAULT_MAX_TOKENS
+        global_template = await self.llm.count_tokens(
+            assign_global_prompt(task=self.task, question=self.user_prompt, chunk_subtitle=None))
+        macro_template = await self.llm.count_tokens(
+            assign_macro_prompt(task=self.task, st_tm=0, end_tm=0, question=self.user_prompt, chunk_subtitle=None))
+        if self.use_t_minus_1_for_llm:
+            # the previous summary of the level is not written yet when the level is planned
+            macro_template += max_tokens + await self.llm.count_tokens(
+                assign_t_minus_prompt(task=self.task, dur=0, past_summary="", st_tm=0, end_tm=0))
+        budgets = {
+            "global": self.context_len - max_tokens - global_template - AUTO_LEVELS_MARGIN_TOKENS,
+            "macro": self.context_len - max_tokens - macro_template - AUTO_LEVELS_MARGIN_TOKENS,
+        }
+        # Subtitles of each level-0 chunk; a macro prompt carries the subtitles of its whole span
+        subtitles = [await self._get_subtitle(chunk) or "" for chunk in self.chunklist_dict[0]]
+        subtitle_costs = await self.llm.count_tokens_many(subtitles) if any(subtitles) else [0] * len(subtitles)
+        # a summary is at most max_tokens, plus its timestamp header
+        total = sum(subtitle_costs) if any(subtitles) else 0
+        # room for at least two summaries (each at most max_tokens, plus its timestamp header)
+        if self.global_with_subtitles and (total > AUTO_LEVELS_MAX_SUBTITLE_RATIO * self.context_len or
+                                           total + 2 * (max_tokens + AUTO_LEVELS_HEADER_TOKENS) > budgets["global"]):
+            self._subtitles_too_long(f"The subtitles (about {total} tokens) are too long for the global summary: "
+                                     f"over {AUTO_LEVELS_MAX_SUBTITLE_RATIO:.0%} of the model context "
+                                     f"({self.context_len} tokens)")
+        self._auto_budgets, self._subtitle_costs = budgets, subtitle_costs
+
+    def _subtitles_too_long(self, reason: str) -> None:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=ErrorResponse(
+                error_message="Summarization failed",
+                details=f"{reason}. Set processor_kwargs.global_with_subtitles to false to summarize the whole "
+                        f"video from the chunk summaries without the subtitles, or use a model with a larger context"
+            ).model_dump()
+        )
+
+    async def _summarize_auto(self) -> None:
+        """
+        Build and summarize the levels above level 0 from the captions: the summaries of a level go
+        to the global summary once they all fit in the model context, otherwise into the fewest
+        groups of equal count that fit, which become the next level.
+        """
+        budgets, subtitle_costs = dict(self._auto_budgets), self._subtitle_costs
+        sep = await self.llm.count_tokens(MACRO_SEPARATOR)
+
+        level, retries = 0, 0
+        while True:
+            items = self.chunklist_dict[level]
+            texts = [chunk.get_timestamp_desc() + '\n' + chunk.desc for chunk in items]
+            base_costs = [c + sep for c in await self.llm.count_tokens_many(texts)]
+            costs = [c + sub for c, sub in zip(base_costs, subtitle_costs)]
+            global_costs = costs if self.global_with_subtitles else base_costs
+            if sum(global_costs) <= budgets["global"]:
+                if not self.global_with_subtitles:
+                    self._levels_without_subtitles.add(level + 1)
+                costs = global_costs
+                self._build_root(level + 1)
+                self.level_sizes = self.level_sizes[:level + 1] + [-1]
+                logger.info(f"Auto levels: level={level} items={len(items)} tokens={sum(costs)} "
+                            f"budget={budgets['global']} -> global")
+                await self._emit("stage_started", {"stage": "global", "total": 1})
+                await self._summarize_macro(self.rootChunk)
+                await self._emit("stage_finished", {"stage": "global"})
+                if self.rootChunk.desc.startswith(REJECTED_PREFIX) and retries < AUTO_LEVELS_MAX_RETRIES:
+                    retries += 1
+                    budgets["global"] = min(budgets["global"], sum(costs)) * 3 // 4
+                    budgets["macro"] = min(budgets["macro"], budgets["global"])
+                    logger.warning(f"Auto levels: global summary rejected by the model server, "
+                                   f"retrying with budget {budgets['global']}")
+                    self._drop_level(level + 1)
+                    self._levels_without_subtitles.discard(level + 1)
+                    continue
+                break
+
+            group_size = plan_group_size(costs, budgets["macro"])
+            if group_size is None and any(subtitle_costs) and plan_group_size(base_costs, budgets["macro"]):
+                if self.global_with_subtitles:
+                    self._subtitles_too_long(f"The subtitles at level {level + 1} do not fit in the model "
+                                             f"context ({self.context_len} tokens)")
+                # the groups do not fit with their subtitles: summarize this level without them
+                group_size, costs = plan_group_size(base_costs, budgets["macro"]), base_costs
+                self._levels_without_subtitles.add(level + 1)
+                logger.warning(f"Auto levels: the subtitles do not fit at level {level + 1}, "
+                               f"its summaries are made without them")
+            if group_size is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=ErrorResponse(
+                        error_message="Summarization failed",
+                        details=f"The model context ({self.context_len} tokens) is too small for the "
+                                f"summaries at level {level}"
+                    ).model_dump()
+                )
+            self._build_macro_level(level + 1, group_size)
+            self.rootLevel = level + 2      # at least: the level being built is below the root
+            logger.info(f"Auto levels: level={level} items={len(items)} tokens={sum(costs)} "
+                        f"budget={budgets['macro']} -> group size {group_size}")
+            await self._emit("stage_started", {"stage": "macro", "level": level + 1,
+                                               "total": len(self.chunklist_dict[level + 1])})
+            await self._summarize_level(level + 1)
+            await self._emit("stage_finished", {"stage": "macro", "level": level + 1})
+            if (any(chunk.desc.startswith(REJECTED_PREFIX) for chunk in self.chunklist_dict[level + 1])
+                    and retries < AUTO_LEVELS_MAX_RETRIES):
+                retries += 1
+                largest = max(sum(costs[i:i + group_size]) for i in range(0, len(costs), group_size))
+                budgets["macro"] = min(budgets["macro"], largest) * 3 // 4
+                logger.warning(f"Auto levels: macro summaries rejected by the model server, "
+                               f"retrying with budget {budgets['macro']}")
+                self._drop_level(level + 1)
+                self._levels_without_subtitles.discard(level + 1)
+                continue
+            self.level_sizes = self.level_sizes[:level + 1] + [group_size]
+            subtitle_costs = [sum(subtitle_costs[i:i + group_size]) for i in range(0, len(items), group_size)]
+            level += 1
+        logger.info(f"Auto levels: levels={self.rootLevel + 1}, level_sizes={self.level_sizes}")
 
     async def summarize_micro_chunk(self, chunk: MicroChunkMeta) -> None:
         """
@@ -705,7 +894,7 @@ class VideoSummarizer:
         Args:
             chunk: Macro chunk to summarize
         """
-        subtitle = await self._get_subtitle(chunk)
+        subtitle = None if chunk.level in self._levels_without_subtitles else await self._get_subtitle(chunk)
         
         # Use semaphore to limit concurrent requests
         async with self._semaphore:
@@ -843,7 +1032,7 @@ class VideoSummarizer:
 
         # Attach subchunk summaries
         full_summ_prompt += '\n\n>|<\n{}\n>|<'
-        prompt = full_summ_prompt.format("\n>|<\n".join(subchunk_summaries))
+        prompt = full_summ_prompt.format(MACRO_SEPARATOR.join(subchunk_summaries))
 
         # Optional T-1 context for LLM (non-global levels)
         if self.use_t_minus_1_for_llm and (chunk.level < self.rootLevel) and (chunk.id > 0):
@@ -856,6 +1045,25 @@ class VideoSummarizer:
             ) + '\n' + prompt
 
         return prompt
+
+def plan_group_size(costs: List[int], budget: int) -> Optional[int]:
+    """
+    Group size for consecutive items of the given token costs: the fewest groups (at least 2) of equal
+    count (the last one may be smaller) in which every group fits in `budget`. None if no group of
+    two items fits.
+    """
+    n = len(costs)
+    prefix = [0]
+    for c in costs:
+        prefix.append(prefix[-1] + c)
+    for k in range(max(2, math.ceil(prefix[-1] / budget)) if budget > 0 else n, n):
+        g = math.ceil(n / k)
+        if g < 2:
+            break
+        if all(prefix[min(i + g, n)] - prefix[i] <= budget for i in range(0, n, g)):
+            return g
+    return None
+
 
 def _not_none(**kwargs: Any) -> Dict[str, Any]:
     return {k: v for k, v in kwargs.items() if v is not None}

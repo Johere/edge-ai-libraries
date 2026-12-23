@@ -349,3 +349,19 @@ def test_summary_caption_only_requires_subtitles(test_client: TestClient):
     detail = response.json()["detail"]
     assert detail["error_message"] == "Summarization failed!"
     assert "video or video_subtitles" in detail["details"]
+
+
+@pytest.mark.api
+@patch("video_analyzer.api.endpoints.summarization.VideoSummarizer")
+@patch("video_analyzer.api.endpoints.summarization.validate_video_path")
+def test_summary_endpoint_returns_levels_used(mock_validate_video_path, mock_video_summarizer, test_client: TestClient):
+    mock_validate_video_path.return_value = "/tmp/demo.mp4"
+    instance = MagicMock()
+    instance.summarize = AsyncMock(return_value=("job-1", {"summary": "ok", "video_duration": 600.0,
+                                                           "levels": 3, "level_sizes": [1, 11, -1]}))
+    mock_video_summarizer.return_value = instance
+
+    response = test_client.post("/v1/summary", json={"video": "/tmp/demo.mp4"})
+
+    assert response.status_code == 200
+    assert (response.json()["levels"], response.json()["level_sizes"]) == (3, [1, 11, -1])

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Video fingerprint and memory ids.
 
-The same video content gets the same ``video_hash`` whatever its file name or location,
+The same video file gets the same ``video_hash`` whatever its file name or location,
 so its memory is reused. ``memory_id = <video name>-<video_hash>-<config fingerprint>``:
 the name is only for people reading ids; lookups use the hash and the config fingerprint.
 """
@@ -18,9 +18,10 @@ from urllib.parse import urlparse
 import numpy as np
 
 # bump when the frame sampling / hashing changes: cached fingerprints of the old algorithm are ignored
-FINGERPRINT_VERSION = 2
+FINGERPRINT_VERSION = 3
 SAMPLE_FRAMES = 16
 THUMB = 64
+SAMPLE_BYTES = 4 << 20      # bytes read at the start, middle and end of the file
 FINGERPRINT_WORKERS = 4
 MEMORY_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,48}-[0-9a-f]{16}-[0-9a-f]{8}$")
 
@@ -44,9 +45,22 @@ def _grab(path: str, idx: List[int]) -> List[np.ndarray]:
     return out
 
 
+def _byte_sample(path: str) -> bytes:
+    """File size and the bytes at its start, middle and end. Two recordings that look the same in the
+    sampled frames (e.g. a fixed camera on a static scene) still differ here."""
+    size = os.path.getsize(path)
+    h = hashlib.sha256(str(size).encode())
+    with open(path, "rb") as f:
+        for offset in (0, max(0, size // 2 - SAMPLE_BYTES // 2), max(0, size - SAMPLE_BYTES)):
+            f.seek(offset)
+            h.update(f.read(SAMPLE_BYTES))
+    return h.digest()
+
+
 def video_fingerprint(path: str) -> Dict[str, Any]:
-    """Hash of 16 evenly spaced frames (64x64 grey, quantized) plus frame count, fps and size.
-    The frames are decoded by a few captures in parallel: seeking dominates on long videos."""
+    """Hash of 16 evenly spaced frames (64x64 grey, quantized), frame count, fps and size, and the
+    file size and bytes at its start, middle and end. The frames are decoded by a few captures in
+    parallel: seeking dominates on long videos."""
     import cv2
 
     cap = cv2.VideoCapture(path)
@@ -67,6 +81,7 @@ def video_fingerprint(path: str) -> Dict[str, Any]:
         thumbs = dict(zip([i for g in groups for i in g],
                           [t for ts in pool.map(lambda g: _grab(path, g), groups) for t in ts]))
     h = hashlib.sha256(f"{n}|{fps:.3f}|{width}x{height}".encode())
+    h.update(_byte_sample(path))
     for i in idx:
         h.update((thumbs[i] >> 3).tobytes())        # 32 grey levels: tolerant to decoder rounding
     return {"video_hash": h.hexdigest()[:16], "num_frames": n, "fps": fps,

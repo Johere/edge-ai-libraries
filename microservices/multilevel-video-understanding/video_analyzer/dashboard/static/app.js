@@ -589,6 +589,13 @@ const hms = (s) => { if (s == null || !isFinite(s)) return "—"; s = Math.max(0
   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h} h ${m} min` : m ? `${m} min ${x} s` : `${x} s`; };
 const nameOf = (memoryId) => (memoryId || "").replace(/-[0-9a-f]{16}-[0-9a-f]{8}$/, "");
 
+// write only when the content changed: a periodic refresh leaves unchanged parts (and the scroll) alone
+function setHTML(el, html) {
+  if (el._html === html) return;
+  el.innerHTML = html;
+  el._html = html;
+}
+
 function toast(msg, kind = "ok") {
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
@@ -619,14 +626,14 @@ async function refreshWorkbench() { await Promise.all([refreshJobs(), refreshMem
 async function refreshVideos() {
   let vids;
   try { vids = (await call("GET", "videos")).videos; } catch (e) { return; }
-  $("vid-table").querySelector("tbody").innerHTML = vids.map((v) => `<tr>
+  setHTML($("vid-table").querySelector("tbody"), vids.map((v) => `<tr>
     <td><b>${esc(v.filename)}</b><div class="mono small muted">${esc(v.video)}</div></td>
     <td class="small">${(v.size_bytes / 1048576).toFixed(1)} MB</td><td class="small">${ago(v.created_at)}</td>
     <td>${v.persist ? '<span class="status st-pin">kept</span>' : '<span class="status st-cancelled">until used</span>'}</td>
     <td class="actions"><button data-act="use" data-video="${esc(v.video)}">Use</button>
       <button data-act="keep" data-asset="${v.asset_id}" data-persist="${v.persist ? 1 : 0}">${v.persist ? "Don't keep" : "Keep"}</button>
       <button data-act="del" data-asset="${v.asset_id}" class="danger">Delete</button></td></tr>`).join("")
-    || '<tr><td colspan="5" class="hint">No uploaded videos.</td></tr>';
+    || '<tr><td colspan="5" class="hint">No uploaded videos.</td></tr>');
 }
 
 function uploadVideo(file, persist) {
@@ -698,8 +705,7 @@ function jobCard(j) {
     j.memory_id && j.status === "completed" ? `<button data-act="open" data-mem="${esc(j.memory_id)}">Open memory</button>` : "",
     `<button data-act="details" data-job="${j.job_id}" class="${open ? "on" : ""}">${open ? "Hide" : "Details"}</button>`,
   ].join("");
-  return `<div class="job ${j.status}" data-job="${j.job_id}">
-    <div class="job-main">
+  return `<div class="job-main">
       <div class="job-id"><span class="status ${STATUS_CLASS[j.status] || ""}">${esc(j.status)}</span>
         <b>${esc(nameOf(j.memory_id) || (j.type === "summary" ? "summary" : "—"))}</b>
         <span class="muted small">${j.type === "memory_construct" ? "memory" : esc(j.type)} · ${j.job_id.slice(0, 8)}${j.attempt > 1 ? ` · attempt ${j.attempt}` : ""}</span></div>
@@ -709,9 +715,7 @@ function jobCard(j) {
       <div class="job-times" data-times="${j.job_id}">${timesHtml(j, t)}</div>
       <div class="actions">${acts}</div>
     </div>
-    ${j.error ? `<div class="err small">${esc(j.error)}</div>` : ""}
-    ${open ? `<div class="job-detail" id="detail-${j.job_id}">${detailShell(j, open)}</div>` : ""}
-  </div>`;
+    ${j.error ? `<div class="err small">${esc(j.error)}</div>` : ""}`;
 }
 
 function timesHtml(j, t) {
@@ -729,11 +733,48 @@ function tickTimes() {           // running jobs: run time / eta advance every s
 }
 
 function renderJobs() {
-  // keep the scroll position of open event logs across re-renders
-  const scroll = {};
-  for (const [id] of wb.open) { const b = document.getElementById(`dbody-${id}`); if (b) scroll[id] = b.scrollTop; }
-  $("jobs").innerHTML = wb.jobs.map(jobCard).join("") || '<p class="hint">No jobs yet: construct a memory above or submit POST /v1/summary/jobs.</p>';
-  for (const [id] of wb.open) { const b = document.getElementById(`dbody-${id}`); if (b && scroll[id] != null) b.dataset.keep = scroll[id]; loadDetail(id); }
+  // Update the cards in place: unchanged cards and open details stay as they are, so the page does
+  // not jump while it refreshes. An open detail reloads when its job changed, or its tab or filter did.
+  const box = $("jobs");
+  if (!wb.jobs.length) {
+    setHTML(box, '<p class="hint">No jobs yet: construct a memory above or submit POST /v1/summary/jobs.</p>');
+    return;
+  }
+  if (box.querySelector(":scope > .hint")) { box.innerHTML = ""; box._html = null; }
+  const cards = new Map([...box.querySelectorAll(":scope > .job")].map((el) => [el.dataset.job, el]));
+  wb.jobs.forEach((j, i) => {
+    let el = cards.get(j.job_id);
+    cards.delete(j.job_id);
+    if (!el) {
+      el = document.createElement("div");
+      el.dataset.job = j.job_id;
+      el.innerHTML = '<div class="job-head"></div>';
+    }
+    el.className = `job ${j.status}`;
+    setHTML(el.querySelector(".job-head"), jobCard(j));
+    const tab = wb.open.get(j.job_id);
+    let detail = el.querySelector(".job-detail");
+    if (!tab) {
+      detail?.remove();
+    } else {
+      const view = `${tab}|${tab === "events" ? wb.evFilter || "all" : ""}`;
+      if (!detail || detail.dataset.view !== view) {
+        detail?.remove();
+        detail = document.createElement("div");
+        detail.className = "job-detail";
+        detail.id = `detail-${j.job_id}`;
+        detail.dataset.view = view;
+        detail.innerHTML = detailShell(j, tab);
+        el.appendChild(detail);
+        loadDetail(j.job_id);
+      } else if (j.status === "running" || detail.dataset.loaded !== String(j.updated_at)) {
+        loadDetail(j.job_id);
+      }
+      detail.dataset.loaded = String(j.updated_at);
+    }
+    if (box.children[i] !== el) box.insertBefore(el, box.children[i] || null);
+  });
+  for (const el of cards.values()) el.remove();
 }
 
 function detailShell(j, tab) {
@@ -765,11 +806,11 @@ async function loadDetail(jobId) {
     const rows = [["job id", j.job_id], ["type", j.type], ["memory id", j.memory_id], ["status", j.status], ["attempt", j.attempt],
                   ["created", new Date(j.created_at * 1000).toLocaleString()], ["first started", j.started_at && new Date(j.started_at * 1000).toLocaleString()],
                   ["finished", j.finished_at && new Date(j.finished_at * 1000).toLocaleString()], ["run time", hms(jobTimes(j).run)], ["error", j.error]];
-    body.innerHTML = `<dl class="kv">${rows.filter(([, v]) => v != null && v !== "").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`;
+    setHTML(body, `<dl class="kv">${rows.filter(([, v]) => v != null && v !== "").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`);
     return;
   }
   if (tab === "result") {
-    body.innerHTML = j.result ? `<pre>${esc(JSON.stringify(j.result, null, 2))}</pre>` : '<p class="hint">No result yet (available once the job completes).</p>';
+    setHTML(body, j.result ? `<pre>${esc(JSON.stringify(j.result, null, 2))}</pre>` : '<p class="hint">No result yet (available once the job completes).</p>');
     return;
   }
   let evs;
@@ -798,11 +839,11 @@ async function loadDetail(jobId) {
     const now = Date.now() / 1000;
     for (const [stage, ts] of Object.entries(open))
       if (j.status === "running") rows.push({ stage, start: ts, took: now - ts, running: true });
-    body.innerHTML = rows.length ? `<table class="grid compact"><thead><tr><th>Stage</th><th>Started</th><th>Took</th><th>Result</th></tr></thead><tbody>${rows.map((r) => r.marker
+    setHTML(body, rows.length ? `<table class="grid compact"><thead><tr><th>Stage</th><th>Started</th><th>Took</th><th>Result</th></tr></thead><tbody>${rows.map((r) => r.marker
       ? `<tr class="marker"><td colspan="4">${esc(r.marker)} · ${new Date(r.ts * 1000).toLocaleTimeString()}</td></tr>`
       : `<tr><td>${esc(STAGE_LABEL[r.stage] || r.stage)}</td><td class="small">${new Date(r.start * 1000).toLocaleTimeString()}</td>
          <td><b>${hms(r.took)}</b>${r.running ? ' <span class="muted small">running</span>' : ""}</td><td class="small mono">${esc(r.detail || "")}</td></tr>`).join("")}</tbody></table>`
-      : '<p class="hint">No stage has started yet.</p>';
+      : '<p class="hint">No stage has started yet.</p>');
     return;
   }
   const f = wb.evFilter || "all";
@@ -814,9 +855,10 @@ async function loadDetail(jobId) {
     return `<div class="ev ev-${e.type}"><span class="t">${new Date(e.ts * 1000).toLocaleTimeString()}</span><span class="ty">${esc(e.type)}</span><span class="b">${esc(body2)}</span></div>`;
   };
   const shown = evs.filter(keep);
-  const kept = body.dataset.keep != null ? +body.dataset.keep : null;
-  const stick = kept == null || body.scrollHeight - kept - body.clientHeight < 30;
-  body.innerHTML = `<div class="evcount muted small">${shown.length} of ${evs.length} events${shown.length > 300 ? " (latest 300)" : ""}</div>` + shown.slice(-300).map(line).join("");
+  // follow the tail, unless the user scrolled up to read
+  const first = body._html == null, kept = body.scrollTop;
+  const stick = first || body.scrollHeight - kept - body.clientHeight < 30;
+  setHTML(body, `<div class="evcount muted small">${shown.length} of ${evs.length} events${shown.length > 300 ? " (latest 300)" : ""}</div>` + shown.slice(-300).map(line).join(""));
   body.scrollTop = stick ? body.scrollHeight : kept;
 }
 
@@ -826,7 +868,7 @@ function renderSummary() {
   const items = [[c("running"), "running", "st-running"], [c("queued"), "queued", "st-queued"], [c("failed"), "failed", "st-failed"],
                  [c("completed"), "completed", "st-done"], [wb.memories.filter((m) => m.complete).length, "memories", ""],
                  [wb.memories.filter((m) => m.pinned).length, "pinned", ""], [`${(size / 1048576).toFixed(1)} MB`, "on disk", ""]];
-  $("wb-summary").innerHTML = items.map(([v, k, cls]) => `<span class="chip ${cls}"><b>${esc(v)}</b>${esc(k)}</span>`).join("");
+  setHTML($("wb-summary"), items.map(([v, k, cls]) => `<span class="chip ${cls}"><b>${esc(v)}</b>${esc(k)}</span>`).join(""));
 }
 
 // ---- memories table
@@ -852,7 +894,7 @@ function renderMemTable() {
     th.dataset.dir = th.dataset.sort === key ? (dir > 0 ? "▲" : "▼") : "";
   });
   const building = new Map(wb.jobs.filter((j) => j.memory_id && !TERMINAL.includes(j.status)).map((j) => [j.memory_id, j]));
-  $("mem-table").querySelector("tbody").innerHTML = shown.map((m) => {
+  setHTML($("mem-table").querySelector("tbody"), shown.map((m) => {
     const b = m.bundle || {}, job = building.get(m.memory_id);
     const video = m.video && m.video !== "none" ? m.video.split("/").pop() : "text-only";
     const state = m.complete ? '<span class="status st-done">ready</span>'
@@ -871,7 +913,7 @@ function renderMemTable() {
         <button data-act="pin" data-mem="${esc(m.memory_id)}" data-pinned="${m.pinned ? 1 : 0}">${m.pinned ? "Unpin" : "Pin"}</button>
         <button data-act="download" data-mem="${esc(m.memory_id)}" title="Download zip">↓</button>` : ""}
         <button data-act="delete" data-mem="${esc(m.memory_id)}" class="danger" ${m.pinned ? 'title="Unpin to delete" disabled' : ""}>Delete</button></td></tr>`;
-  }).join("") || '<tr><td colspan="10" class="hint">No memories.</td></tr>';
+  }).join("") || '<tr><td colspan="10" class="hint">No memories.</td></tr>');
   const sel = shown.filter((m) => m.complete);
   $("mem-all").checked = sel.length > 0 && sel.every((m) => wb.selected.has(m.memory_id));
   $("mem-download").disabled = $("mem-delete").disabled = wb.selected.size === 0;

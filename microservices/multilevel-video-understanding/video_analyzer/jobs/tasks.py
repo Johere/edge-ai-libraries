@@ -56,6 +56,9 @@ async def summarize_body(handle: JobHandle) -> Dict[str, Any]:
                     counts["caption_total"] = data["total"]
                     started["caption"] = time.time()
                     await _report(handle, counts, None)      # show the totals (and reused captions) at once
+                elif data["stage"] == "macro" and "level" in data:
+                    counts["units_total"] += data["total"]  # auto levels: each level is known once planned
+                    await _report(handle, counts, started["caption"])
                 return
             if event_type == "stage_finished":
                 await handle.finish_stage(data["stage"])
@@ -88,9 +91,13 @@ async def summarize_body(handle: JobHandle) -> Dict[str, Any]:
                                   chunking=summarizer.chunking_params)
 
         # One unit per model call: each micro chunk, each macro chunk, and the global summary
-        counts["units_total"] = (len(summarizer.chunklist_dict[0])
-                                 + sum(len(summarizer.chunklist_dict[lv]) for lv in range(1, summarizer.rootLevel))
-                                 + (1 if summarizer.rootLevel > 0 else 0))
+        if summarizer.rootLevel is None:
+            # auto levels: the macro levels are added as they are planned
+            counts["units_total"] = len(summarizer.chunklist_dict[0]) + 1
+        else:
+            counts["units_total"] = (len(summarizer.chunklist_dict[0])
+                                     + sum(len(summarizer.chunklist_dict[lv]) for lv in range(1, summarizer.rootLevel))
+                                     + (1 if summarizer.rootLevel > 0 else 0))
         # A resumed or restarted job skips the chunks an earlier attempt already captioned
         reused = summarizer.apply_prefilled_captions(await _previous_captions(handle))
         if reused:
@@ -109,6 +116,8 @@ async def summarize_body(handle: JobHandle) -> Dict[str, Any]:
             "video_name": request.get("video"),
             "video_duration": response["video_duration"],
             "usage": response.get("usage"),
+            "levels": response.get("levels"),
+            "level_sizes": response.get("level_sizes"),
         }
     finally:
         if temp_video_path:
