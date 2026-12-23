@@ -16,3 +16,4 @@ workspace
 *.xlsx
 **/restler_output/**
 dev-docs/
+**/results
