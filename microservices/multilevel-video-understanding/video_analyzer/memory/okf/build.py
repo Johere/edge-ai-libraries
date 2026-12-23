@@ -35,7 +35,7 @@ class BuildConfig:
     """Build settings, flattened from the dev repo's build config (serving.*, phase1.*,
     phase2.* -> phase2_*, phase3.* -> phase3_*). Defaults are the validated values."""
     # serving
-    context_len: int = 131072
+    context_len: int = 65536          # fallback when the served max_model_len is unknown
     context_frac: float = 0.8
     output_reserve: int = 16384
     max_concurrency: int = 64

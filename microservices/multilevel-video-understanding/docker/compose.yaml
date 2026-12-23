@@ -92,6 +92,7 @@ services:
       - MEMORY_RETAIN_MAX_COUNT=${MEMORY_RETAIN_MAX_COUNT:-0}
       - MEMORY_RETAIN_MAX_DAYS=${MEMORY_RETAIN_MAX_DAYS:-0}
       - MEMORY_MIN_FREE_GB=${MEMORY_MIN_FREE_GB:-1}
+      - MEMORY_CONTEXT_LEN=${MEMORY_CONTEXT_LEN:-0}
     restart: unless-stopped
     security_opt:
       - apparmor=docker-default

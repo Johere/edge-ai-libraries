@@ -214,6 +214,21 @@ class OkfClient:
         except Exception:  # noqa: BLE001
             return len(text) // 4
 
+    async def max_model_len(self) -> Optional[int]:
+        """Context window of the served model (vLLM /v1/models `max_model_len`); None if unknown."""
+        try:
+            async with httpx.AsyncClient(timeout=30) as c:
+                r = await c.get(f"{self.base_url}/models",
+                                headers={"Authorization": f"Bearer {self.client.api_key}"})
+                r.raise_for_status()
+                models = r.json().get("data", [])
+        except Exception:  # noqa: BLE001
+            return None
+        for m in models:
+            if m.get("id") == self.model and m.get("max_model_len"):
+                return int(m["max_model_len"])
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Per-video call log (same layout as run_mcqa's per-question logs)

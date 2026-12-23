@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -282,6 +283,13 @@ async def _build(handle: JobHandle, store: MemoryStore, memory_id: str, profile:
     text_client = client(model_cfg.LLM_BASE_URL, model_cfg.LLM_MODEL_NAME, model_cfg.LLM_API_KEY)
     same_model = (model_cfg.VLM_BASE_URL, model_cfg.VLM_MODEL_NAME) == (model_cfg.LLM_BASE_URL, model_cfg.LLM_MODEL_NAME)
     vision_client = None if same_model else client(model_cfg.VLM_BASE_URL, model_cfg.VLM_MODEL_NAME, model_cfg.VLM_API_KEY)
+    # Phase 1 windows are sized from the context window: use the served one, not the profile default
+    context_len = settings.MEMORY_CONTEXT_LEN or await text_client.max_model_len()
+    if context_len:
+        cfg = replace(cfg, context_len=context_len)
+    else:
+        logger.warning(f"Memory {memory_id}: model context window unknown, assuming {cfg.context_len} "
+                       "(set MEMORY_CONTEXT_LEN to the served max_model_len)")
 
     async def on_stage(stage: str, event: str, details: Dict) -> None:
         base, weight = _stage_base(stage)

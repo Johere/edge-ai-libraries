@@ -120,6 +120,7 @@ class Settings(BaseSettings):
     MEMORY_CLEANUP_INTERVAL_H: float = 6            # Cleanup period (also runs after each construction)
     MEMORY_MIN_FREE_GB: float = 1                   # Refuse new constructions (507) below this free disk space
     MEMORY_BUILD_LOG: bool = False                  # Keep each build's full prompt/response log in the memory directory
+    MEMORY_CONTEXT_LEN: int = 0                     # LLM context window for the build; 0 = read max_model_len from the model server
     MEMORY_STAGE_WEIGHTS: Dict[str, float] = {"caption": 0.6, "phase1": 0.05, "phase2": 0.25, "phase3": 0.1}
     MEMORY_IMPORT_MAX_MB: float = 20                # Max size of an imported memory state (POST /v1/memory/import)
     DASHBOARD_ENABLED: bool = True                  # Serve the video memory dashboard at /dashboard/
