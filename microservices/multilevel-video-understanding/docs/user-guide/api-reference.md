@@ -83,6 +83,7 @@ The endpoint accepts three input combinations:
 Request parameters for the summarization endpoint
 
 - **video**: *Required.*. Path to the video file, support 'file:/', 'http://', 'https://' and local path. Local paths must be within one of the JSON-array directories configured by `VIDEO_ALLOWED_PATHS` (default: `[/app, /tmp]`). Set to the string `"none"` for caption-only mode (requires `video_subtitles`).
+- **Remote video URL policy**: The host must resolve to public addresses from the service environment. Private, loopback and link-local targets are rejected by SSRF protection, including internal DNS names that resolve to such addresses. DNS resolution failures are also rejected before a job is created. For internal media, use a service-visible local file under `VIDEO_ALLOWED_PATHS`; the local-file allowlist does not permit private remote URLs. `PROMPT_URL_ALLOWLIST` applies only to prompt content, not video downloads.
 - **PROMPT_URL_ALLOWLIST**: Deployment environment variable containing a JSON array of exact HTTPS prompt URLs permitted for dynamic-task `content.url` input. It defaults to `[]`; configure each permitted URL explicitly.
 - **video_subtitles**: *Optional*. Subtitles in SubRip (.srt) format, as one of `{"path": "/app/subs.srt"}` (a local .srt file readable by the service, e.g. after `docker cp` — mirrors the local-path support of `video`), `{"url": "https://..."}`, `{"text": "<srt>"}`, or `{"b64gzip": "<base64 of gzipped srt>"}`. Required when `video` is `"none"`. Local file, inline text and `b64gzip` inputs are capped by `MAX_SUBTITLE_BYTES`.
 - **task**: *Optional*. Prompt task selecting the summarization flavor. Built-in values: `"summary"` (English, default) and `"summary_zh"` (Chinese). Any other value must be a dynamic task registered via the Prompt Tasks API (see section 4); unknown names are rejected.
@@ -94,9 +95,20 @@ Request parameters for the summarization endpoint
   - **USE_ALL_T-1**: Incorporate time dependency between consecutive chunks for both VLM and LLM inference.
 - **processor_kwargs**: *Optional*. Summarization processing parameters. Currently supported items:
   - **process_fps**: Extract frames at process_fps for input video. Default as *1*.
-  - **levels**: Specify total levels for hierarchical summarization. Default as *3*.
-  - **level_sizes**: Specify chunk group size for each level, must match with `levels`. Default as *[1, 6, -1]*, -1 means using single group at the level.
+  - **levels**: Total levels for hierarchical summarization, or *"auto"* (default): after the chunks are captioned, each level groups as many summaries as fit in the model context, so the fewest model calls are used. A video that fits in one chunk takes a single VLM call. The context length is read from the model serving, or set with the `MODEL_SERVING_CONTEXT_LEN` environment variable.
+  - **level_sizes**: Chunk group size for each level, must match with an integer `levels`; ignored with *"auto"*. Default as *[1, 6, -1]*, -1 means using single group at the level.
   - **chunking_method**: video chunking algorithm, choices: ["pelt", "uniform"], Default as *"pelt"*. Call video-chunking-utils with specific method, pelt with scene-switch based video chunking; uniform with 15s duration for video chunking.
+  - **global_with_subtitles**: With `video_subtitles`, the global summary also reads the subtitles of the whole video (more accurate). Default as *true*. With `"auto"` levels, subtitles over 80% of the model context are rejected with `413`; set *false* to make the global summary from the chunk summaries only.
+  - **chunk_duration**: uniform chunking only, seconds per chunk. Default from `UNIFORM_CHUNK_CONFIG` (15s).
+  - **initial_pen**, **max_iteration**, **max_frame_size**, **sample_fps**, **min_avg_duration**, **max_avg_duration**, **min_chunk_duration**: pelt chunking only, same names and meaning as in `video_chunking.PeltChunking`. Defaults from `PELT_CHUNK_CONFIG`.
+
+  Chunking parameters apply to this request only.
+
+If the client disconnects (for example, `curl` interrupted with Ctrl+C), `POST /v1/summary` stops the summarization. To keep it running without a client, use `POST /v1/summary/jobs`.
+
+**POST /v1/summary/jobs**
+
+Same request as `POST /v1/summary`, run as an async job: returns `202 {"job_id", "type", "status"}` at once. Follow it with the Jobs API (section 5); the summary is in the job's `result`.
 
 **Response**
 A response with the processing status and summary output.
@@ -118,9 +130,13 @@ A response with the processing status and summary output.
     "image_tokens": 0,
     "completion_tokens": 0,
     "total_tokens": 0
-  }
+  },
+  "levels": 3,
+  "level_sizes": [1, 11, -1]
 }
 ```
+
+`levels` and `level_sizes` are the ones used for this summary; with `"auto"` they show the chosen structure.
 
 - Bad Request. Code: 400
 
@@ -198,3 +214,87 @@ Success returns `201` with the task detail (same shape as GET `/{name}`). Confli
 **PATCH /v1/tasks/{name}** — rename (`new_task_name`), change `description`, and/or regenerate sections (`mode` + `description`/`content`). At least one field required. Built-ins return `403 builtin_immutable`.
 
 **DELETE /v1/tasks/{name}** — delete a dynamic task (`204`). Built-ins return `403 builtin_immutable`; unknown names return `404`.
+
+## 5. Jobs API
+
+Async jobs (`POST /v1/summary/jobs`, `POST /v1/memory`) run in a job worker and need Redis (see [Get Started](./get-started.md)); without it these endpoints return `503`. A job moves through `queued` → `running` → `completed` | `failed` | `cancelled`.
+
+**GET /v1/jobs?status=&type=&limit=&cursor=** — list jobs, newest first.
+
+**GET /v1/jobs/{job_id}** — status, stage, progress and, once completed, the result:
+
+```json
+{
+  "job_id": "7f7cc9c417b648a6961284fba4ff5d95",
+  "type": "summary",
+  "status": "running",
+  "stage": "caption",
+  "progress": {"captions_done": 19, "captions_total": 61, "phase_pct": 31.1, "overall_pct": 26.0},
+  "eta_s": 271.8,
+  "attempt": 1,
+  "result": null,
+  "created_at": 1797500148.77, "started_at": 1797500149.09, "finished_at": null, "run_seconds": 22.6
+}
+```
+
+**GET /v1/jobs/{job_id}/events?cursor=&limit=** — events after `cursor` (poll with the returned `next_cursor`). **GET /v1/jobs/{job_id}/stream** — the same events as Server-Sent Events; reconnect with `Last-Event-ID`.
+
+| type | data |
+|---|---|
+| `stage_started` / `stage_finished` | `stage`, … |
+| `chunk_caption` | `chunk_id`, `start`, `end`, `text` |
+| `macro_summary` | `level`, `chunk_id`, `start`, `end`, `text`, `is_global` |
+| `log` | `level`, `msg` |
+| `retry` | `attempt`, `reason` |
+| `error` / `completed` / `cancelled` | terminal; `error` carries `message` |
+
+**POST /v1/jobs/{job_id}/cancel** — cancel a queued or running job. **POST /v1/jobs/{job_id}/resume** — run a failed or cancelled job again; finished work (e.g. chunk captions) is reused.
+
+`examples/summary_client.py` is a reference client.
+
+## 6. Memory API
+
+A **memory** is a structured description of one long video — overview, chapters, scenes, people and objects, events, relations, on-screen text — built once and reused for any number of questions. It is identified by the video content and the configuration, so the same video under another name or path is not built again.
+
+**POST /v1/memory** — construct a memory (as a job), or reuse an existing one.
+
+```json
+{"video": "/app/videos/match.mp4", "profile": "1.0.0", "force_rebuild": false, "processor_kwargs": {"chunk_duration": 60}}
+```
+
+- **video**: same forms as `POST /v1/summary`. `"none"` with `video_subtitles` (same forms as `POST /v1/summary`) builds a text-only memory from subtitles. Remote URLs follow the policy of section 3; a rejected URL returns `400` without creating a job.
+- **processor_kwargs**: chunking parameters only (section 3).
+- Returns `200 {"status": "ready", "memory_id", "overview"}` when the memory exists, otherwise `202 {"status", "memory_id", "job_id"}`.
+
+**POST /v1/memory/import** — register a memory built elsewhere, in the format of `GET /v1/memory/{memory_id}/state`: `{"name", "video"?, "state", "overwrite"?}`. Returns `201 {"status": "ready", "memory_id", "overview"}`; an invalid state returns `400` with the problems.
+
+| Method | Path | |
+|---|---|---|
+| GET | `/v1/memory` · `/v1/memory/{memory_id}` | list memories · metadata (video, overview, models, build stages, size, pinned; `caption_gaps`: parts of the video that could not be captioned) |
+| GET | `/v1/memory/{memory_id}/state` | the memory |
+| GET | `/v1/memory/{memory_id}/captions` | chunk captions, also while the memory is being built |
+| GET | `/v1/memory/export?ids=…` | download memories as a zip |
+| PATCH | `/v1/memory/{memory_id}` | `{"pinned": true}`: never removed by cleanup |
+| DELETE | `/v1/memory/{memory_id}` · `/v1/memory?confirm=true` | delete one memory · many memories |
+
+## 7. Memory Query API
+
+These endpoints index a question against a memory. The service does not compute embeddings or generate the answer: the client ranks the units with its own embedder and answers with its own vision model. `examples/memory_mcqa_client.py` is a complete multiple-choice client.
+
+| Endpoint | Input → output |
+|---|---|
+| `GET /v1/memory/{id}/index` | the query index of the memory (units, events, entities, scenes, captions) |
+| `GET /v1/memory/{id}/units` | `[{unit_id, span, text, frame_times}]`: what the client embeds |
+| `POST /v1/memory/{id}/query/contract` | `{question, options?}` → the evidence the question needs (target, anchors, constraint, scope), texts to embed, graph operators |
+| `POST /v1/memory/{id}/query/graph-ops` | `{ops: [...], weights?}` → units matched by each operator (`time_window`, `entity`, `ocr`, `occurrence`, `stretch`, `order`, `intersect`), a score per unit, and the resident memory map (overview, timeline, cast) |
+
+## 8. Videos API
+
+Upload a video to the service and pass the returned `video` path to `POST /v1/summary`, `/v1/summary/jobs` or `/v1/memory`. Unless uploaded with `persist=true`, a video is deleted once a job using it completed; unused uploads are removed after `VIDEO_ASSET_TTL_H` hours.
+
+| Method | Path | |
+|---|---|---|
+| POST | `/v1/videos` | multipart `file`, `persist` (default `false`) → `201 {asset_id, video, filename, size_bytes, persist}` |
+| GET | `/v1/videos` · `/v1/videos/{asset_id}` | list uploads · one upload |
+| PATCH | `/v1/videos/{asset_id}` | `{"persist": true}`: keep it after use |
+| DELETE | `/v1/videos/{asset_id}` | delete an upload |

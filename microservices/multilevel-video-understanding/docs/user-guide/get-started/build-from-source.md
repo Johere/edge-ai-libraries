@@ -66,7 +66,7 @@ Usage: ./setup_docker.sh [options]
 
 Options:
   --prod                Create and start production containers only
-  --light               Reuse an existing serving at VLM_BASE_URL/LLM_BASE_URL if healthy; start multilevel only"
+   --light               Skip model-serving; recreate and restart all other services
   --build               Build production Docker image only
   --build-prod          Build and then run production Docker images
   --down                Stop and remove all containers, networks, and volumes
@@ -75,11 +75,16 @@ Options:
 Examples:
   ./setup_docker.sh                    Create and start production containers only
   ./setup_docker.sh --prod             Create and start production containers only
-  ./setup_docker.sh --light            Use existing serving: start multilevel only when the serving is already healthy"
+   ./setup_docker.sh --light            Leave model-serving untouched; restart all other services
   ./setup_docker.sh --build            Build production Docker image only
   ./setup_docker.sh --build-prod       Build and then run production Docker images
   ./setup_docker.sh --down             Stop and remove all containers
 ```
+
+`--light` does not health-check or start model-serving, and never falls back to a
+full-stack start. It recreates all other configured services, including Redis and
+any enabled workers, while preserving named volumes and the host memory cache.
+Ensure the configured model-serving endpoint is available before using the service.
 
 ### Setup and run on host
 

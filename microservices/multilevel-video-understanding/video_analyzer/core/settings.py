@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
-from typing import List, Literal
+from typing import Dict, List, Literal, Union
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 
@@ -54,8 +54,8 @@ class Settings(BaseSettings):
     # Summarizer configs
     DEFAULT_SUMMARIZATION_METHOD: str = "USE_ALL_T-1"
     ## Default levels for multi-level description
-    DEFAULT_LEVELS: int = 3                                 # Details: level 0: micro_chunks, level 2~(N-1): macro_chunks, level N: global
-    DEFAULT_LEVEL_SIZES: List = [1, 6, -1]                  # chunk group size for each level, -1 means use single group
+    DEFAULT_LEVELS: Union[int, Literal["auto"]] = "auto"    # "auto": chosen from the captions and the model context; else level 0: micro_chunks, level 1~(N-2): macro_chunks, level N-1: global
+    DEFAULT_LEVEL_SIZES: List = [1, 6, -1]                  # chunk group size for each level, -1 means use single group (used when levels is an integer)
     ## Subtitle payload size limit (bytes) for inline text or decompressed b64gzip
     MAX_SUBTITLE_BYTES: int = Field(10 * 1024 * 1024, env="MAX_SUBTITLE_BYTES")  # default: 10MB
     VIDEO_ALLOWED_PATHS: List[str] = Field(
@@ -79,6 +79,7 @@ class Settings(BaseSettings):
         "llm-scaler",
         description="Model-serving backend used to select the video request encoding.",
     )
+    MODEL_SERVING_CONTEXT_LEN: int = 0              # Context window of the served text model; 0 = read max_model_len from the model server
 
     @property
     def VLM_VIDEO_FORMAT(self) -> Literal["vllm", "ovms"]:
@@ -100,5 +101,30 @@ class Settings(BaseSettings):
         default_factory=lambda: os.path.expanduser("~/.cache/.multilevel-video-understanding"),
         env="VIDEO_SUMMARY_CACHE",
     )
+
+    # Async jobs (async summary / memory construction), backed by Redis + arq.
+    # Without a reachable Redis the service still starts; only the job endpoints return 503.
+    SERVICE_ROLE: Literal["api", "worker", "all"] = "all"   # "all": API process also runs the job worker
+    REDIS_URL: str = "redis://localhost:6379/0"
+    JOB_MAX_CONCURRENT: int = 2                     # Jobs one worker runs at the same time
+    JOB_TIMEOUT_S: int = 6 * 3600                   # Max run time of one job attempt
+    JOB_MAX_TRIES: int = 5                          # Attempts before a job interrupted by worker restarts fails
+    JOB_HEARTBEAT_S: int = 15                       # A running job refreshes its heartbeat this often
+    JOB_EVENT_TTL_S: int = 7 * 24 * 3600            # Job record and event stream are kept this long after the job ends
+    JOB_EVENT_MAXLEN: int = 10000                   # Approximate cap of events kept per job
+    JOB_LOG_EVENT_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"   # Min level of logs forwarded as job events
+
+    # Long-video memory (POST /v1/memory). Memories live under VIDEO_SUMMARY_CACHE/memory.
+    MEMORY_AUTO_CLEANUP: bool = False               # Periodically delete memories by the two retain rules below
+    MEMORY_RETAIN_MAX_COUNT: int = 0                # Keep at most N memories (least recently used deleted first); 0 = no limit
+    MEMORY_RETAIN_MAX_DAYS: float = 0               # Delete memories not accessed for N days; 0 = no limit
+    MEMORY_CLEANUP_INTERVAL_H: float = 6            # Cleanup period (also runs after each construction)
+    MEMORY_MIN_FREE_GB: float = 1                   # Refuse new constructions (507) below this free disk space
+    MEMORY_BUILD_LOG: bool = False                  # Keep each build's full prompt/response log in the memory directory
+    MEMORY_STAGE_WEIGHTS: Dict[str, float] = {"caption": 0.6, "phase1": 0.05, "phase2": 0.25, "phase3": 0.1}
+    MEMORY_IMPORT_MAX_MB: float = 20                # Max size of an imported memory state (POST /v1/memory/import)
+    DASHBOARD_ENABLED: bool = True                  # Serve the video memory dashboard at /dashboard/
+    VIDEO_UPLOAD_MAX_MB: int = 20480                # Max size of a video uploaded with POST /v1/videos
+    VIDEO_ASSET_TTL_H: float = 24                   # Uploads without persist left unused (or by a failed job) are deleted after this
 
 settings = Settings()

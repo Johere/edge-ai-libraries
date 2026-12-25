@@ -20,32 +20,6 @@ UP_CONTAINERS=true
 DOWN_CONTAINERS=false
 LIGHT_MODE=false
 DOCKER_DIR="$(dirname "$0")/docker"
-VLLM_SERVICE_PORT=${VLLM_SERVICE_PORT:-41091}
-
-# Decide whether we manage the bundled on-device serving or the user has pointed
-# the microservice at an external / remote OpenAI-compatible serving. This is
-# driven entirely by VLM_BASE_URL / LLM_BASE_URL (falling back to the bundled
-# default). The bundled backend is reachable through `model-serving`.
-VLLM_ENDPOINT="${VLM_BASE_URL:-${LLM_BASE_URL:-http://model-serving:8000/v1}}"
-case "$VLLM_ENDPOINT" in
-  http://model-serving:8000/v1|http://model-serving:8000/v1/)
-    USE_LOCAL_VLLM=true ;;
-  *) USE_LOCAL_VLLM=false ;;
-esac
-
-# Host-reachable URL for the readiness probe. The in-network name
-# `model-serving` is not resolvable from the host, so probe the mapped port;
-# a remote endpoint is probed directly at its configured URL.
-if [ "$USE_LOCAL_VLLM" = true ]; then
-  VLLM_HEALTH_URL="http://localhost:${VLLM_SERVICE_PORT}/v1/models"
-else
-  VLLM_HEALTH_URL="${VLLM_ENDPOINT%/}/models"
-fi
-
-# Returns success if the target serving already answers with a loaded model.
-is_vllm_healthy() {
-  curl -s --max-time 5 "$VLLM_HEALTH_URL" 2>/dev/null | grep -q '"id"'
-}
 
 # Display help information
 show_help() {
@@ -55,7 +29,7 @@ show_help() {
   echo ""
   echo "Options:"
   echo "  --prod                End-to-end: start all services (model-serving + multilevel-video-understanding)"
-  echo "  --light               Reuse an existing serving at VLM_BASE_URL/LLM_BASE_URL if healthy; start multilevel only"
+  echo "  --light               Skip model-serving; recreate and restart all other services"
   echo "  --build               Build production Docker image only"
   echo "  --build-prod          Build and then run production Docker images"
   echo "  --down                Stop and remove all containers, networks, and volumes"
@@ -64,7 +38,7 @@ show_help() {
   echo "Examples:"
   echo "  $0                    End-to-end: start all services (default)"
   echo "  $0 --prod             End-to-end: start all services"
-  echo "  $0 --light            Use existing serving: start multilevel only when the serving is already healthy"
+  echo "  $0 --light            Leave model-serving untouched; restart all other services"
   echo "  $0 --build            Build production Docker image only"
   echo "  $0 --build-prod       Build and then run production Docker images"
   echo "  $0 --down             Stop and remove all containers"
@@ -152,20 +126,23 @@ fi
 if [ "$UP_CONTAINERS" = true ]; then
   if docker image inspect "$TARGET_IMAGE_NAME" >/dev/null 2>&1; then
     if [ "$LIGHT_MODE" = true ]; then
-      # User intent (--light): reuse an already-running model serving at the
-      # configured endpoint (VLM_BASE_URL / LLM_BASE_URL) and start only the
-      # microservice. Works for a warm local serving OR an external/remote one.
-      if is_vllm_healthy; then
-        echo "Model serving already healthy at ${VLLM_HEALTH_URL} — starting multilevel-video-understanding only."
-        $DOCKER_CMD up -d --no-deps multilevel-video-understanding
-      elif [ "$USE_LOCAL_VLLM" = true ]; then
-        echo "Local model-serving not healthy yet — starting the full stack instead."
-        echo "(model download, loading and profiling can take 30+ minutes)"
-        $DOCKER_CMD up -d
-      else
-        echo "Warning: external serving not reachable at ${VLLM_HEALTH_URL}; starting multilevel only (it will retry at runtime)."
-        $DOCKER_CMD up -d --no-deps multilevel-video-understanding
+      # Always leave model-serving untouched, regardless of its health or location.
+      # Enumerate services so Redis and any enabled workers are restarted too.
+      SERVICES=$($DOCKER_CMD config --services)
+      LIGHT_SERVICES=()
+      while IFS= read -r service; do
+        if [[ -n "$service" && "$service" != "model-serving" ]]; then
+          LIGHT_SERVICES+=("$service")
+        fi
+      done <<< "$SERVICES"
+      if [[ ${#LIGHT_SERVICES[@]} -eq 0 ]]; then
+        echo "Error: No services other than model-serving are configured."
+        exit 1
       fi
+      echo "Leaving model-serving untouched; recreating and restarting: ${LIGHT_SERVICES[*]}"
+      # --no-deps prevents the microservice's dependency from starting model-serving.
+      # --force-recreate restarts existing services and applies configuration changes.
+      $DOCKER_CMD up -d --no-deps --force-recreate "${LIGHT_SERVICES[@]}"
     else
       # Default (end-to-end): bring up the bundled serving + microservice together.
       echo "Starting all services for $ENVIRONMENT environment..."

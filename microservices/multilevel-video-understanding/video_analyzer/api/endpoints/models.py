@@ -1,8 +1,8 @@
 # Copyright (C) 2025 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
-import os
 from fastapi import APIRouter
 
+from video_analyzer.core.summarizer import model_settings
 from video_analyzer.schemas.summarization import AvailableModelsResponse
 from video_analyzer.utils.logger import logger
 
@@ -30,19 +30,20 @@ async def get_available_models() -> AvailableModelsResponse:
     logger.debug("Getting available models details")
     
     # Convert dictionaries to ModelInfo objects
+    cfg = model_settings()
     llms =  [
                 {
-                    "model_id": os.getenv("LLM_MODEL_NAME"),
-                    "display_name": os.getenv("LLM_MODEL_NAME"),
-                    "base_url": os.getenv("LLM_BASE_URL"),
+                    "model_id": cfg["LLM_MODEL_NAME"],
+                    "display_name": cfg["LLM_MODEL_NAME"],
+                    "base_url": cfg["LLM_BASE_URL"],
                     "description": "Large Language Models for summarization"
                 }
             ]
     vlms = [
                 {
-                    "model_id": os.getenv("VLM_MODEL_NAME"),
-                    "display_name": os.getenv("VLM_MODEL_NAME"),
-                    "base_url": os.getenv("VLM_BASE_URL"),
+                    "model_id": cfg["VLM_MODEL_NAME"],
+                    "display_name": cfg["VLM_MODEL_NAME"],
+                    "base_url": cfg["VLM_BASE_URL"],
                     "description": "Vision and Language Models for summarization"
                 }
             ]

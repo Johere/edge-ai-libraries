@@ -57,7 +57,7 @@ WORKDIR $SETUP_PATH
 COPY pyproject.toml poetry.lock ./
 
 # Install dependencies without dev dependencies
-RUN poetry lock && poetry install --no-root --no-interaction --no-ansi
+RUN poetry lock && poetry install --no-root --no-interaction --no-ansi --without dev
 
 # Install video-chunking-utils from OEP/EAL source.
 RUN git clone --depth 1 https://github.com/open-edge-platform/edge-ai-libraries.git edge-ai-libraries

@@ -86,6 +86,7 @@ The on-device deployment defaults to a single `Qwen/Qwen3.6-35B-A3B` endpoint fo
 
 - [Get Started Guide](./get-started.md)
 - [API Reference](./api-reference.md)
+- [How-to Guides](./how-to-guides.md)
 - [System Requirements](./get-started/system-requirements.md)
 - [Release Notes](./release-notes.md)
 
@@ -95,6 +96,7 @@ The on-device deployment defaults to a single `Qwen/Qwen3.6-35B-A3B` endpoint fo
 
 get-started
 api-reference
+how-to-guides
 Release Notes <./release-notes.md>
 
 :::

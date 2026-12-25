@@ -57,9 +57,8 @@ export USER_GROUP_ID="$(id -g "$USER")"
 # Both roles are served by the same on-device llm-scaler endpoint. The two
 # containers share `app-network`, so the microservice reaches it by service name.
 export VLM_BASE_URL=${VLM_BASE_URL:-http://model-serving:8000/v1}
-export LLM_BASE_URL=${LLM_BASE_URL:-http://model-serving:8000/v1}
 export VLM_MODEL_NAME=${VLM_MODEL_NAME:-${LLM_MODEL}}
-export LLM_MODEL_NAME=${LLM_MODEL_NAME:-${LLM_MODEL}}
+# LLM_BASE_URL / LLM_MODEL_NAME / LLM_API_KEY: only for a separate text model; each defaults to its VLM_* setting
 
 export MAX_CONCURRENT_REQUESTS=4
 export DEFAULT_MAX_TOKENS=512

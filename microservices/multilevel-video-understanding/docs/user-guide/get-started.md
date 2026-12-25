@@ -63,11 +63,19 @@ Model serving (llm-scaler):
 
 Microservice:
 
-- `VLM_MODEL_NAME` / `LLM_MODEL_NAME`: must match the served model name (both default to `LLM_MODEL`).
-- `VLM_BASE_URL` / `LLM_BASE_URL`: OpenAI-compatible endpoints (both default to the on-device serving).
+- `VLM_MODEL_NAME`: must match the served model name (default: `LLM_MODEL`).
+- `VLM_BASE_URL`: OpenAI-compatible endpoint (default: the on-device serving).
+- `LLM_MODEL_NAME` / `LLM_BASE_URL` / `LLM_API_KEY`: only to use a separate text model; each defaults to its `VLM_*` setting.
 - `SERVICE_PORT`: microservice port (default `8192`).
 - `MAX_CONCURRENT_REQUESTS`: max concurrent inference requests (default `4`).
+- `MODEL_SERVING_CONTEXT_LEN`: context length of the served model, used to plan the summary levels and memory builds (default `0`: read from the model serving).
 - `VIDEO_SUMMARY_CACHE_HOST`: host directory for the runtime prompt-registry cache. Must exist as a user-owned directory before `docker compose up` (the script creates it for you).
+
+Async jobs and long-video memories use the bundled `redis` container:
+
+- `SERVICE_ROLE`: `all` (default) runs the job worker in the microservice container; `api` serves the API only (for separate worker containers, see `docker/compose.yaml`).
+- `JOB_MAX_CONCURRENT`: jobs a worker runs at the same time (default `2`).
+- `MEMORY_AUTO_CLEANUP`: periodically delete memories by `MEMORY_RETAIN_MAX_DAYS` / `MEMORY_RETAIN_MAX_COUNT` (default `false`). Pinned memories are kept.
 
 ## Step 2. Prepare the microservice image
 
@@ -85,7 +93,7 @@ Provide the `multilevel-video-understanding` image in one of two ways:
 
 ## Step 3. Launch
 
-The Compose file ([docker/compose.yaml](https://github.com/open-edge-platform/edge-ai-libraries/blob/main/microservices/multilevel-video-understanding/docker/compose.yaml)) defines both services on a shared network: `model-serving` (the llm-scaler model serving) and `multilevel-video-understanding`. The image, mounts, and entrypoint for llm-scaler are defined under `docker/model_serving/llm-scaler/`. Choose one of the two deployment options below.
+The Compose file ([docker/compose.yaml](https://github.com/open-edge-platform/edge-ai-libraries/blob/main/microservices/multilevel-video-understanding/docker/compose.yaml)) defines services on a shared network: `model-serving` (the llm-scaler model serving), `redis` (the async job backend), and `multilevel-video-understanding`. The image, mounts, and entrypoint for llm-scaler are defined under `docker/model_serving/llm-scaler/`. Choose one of the two deployment options below.
 
 ```bash
 chmod +x ./setup_docker.sh
@@ -93,7 +101,7 @@ chmod +x ./setup_docker.sh
 
 ### Option 1 — End-to-end (bundled model serving)
 
-Start **both** the on-device model serving and the microservice together. This is the default. Compose pulls `intel/llm-scaler-vllm:0.14.0-b8.3.2` automatically and names the container `model-serving-llm-scaler`. The microservice `depends_on` the serving being **healthy**, so on the first run Compose waits while the model downloads, loads, and profiles.
+Start **all** services, including the on-device model serving, Redis, and the microservice together. This is the default. Compose pulls `intel/llm-scaler-vllm:0.14.0-b8.3.2` automatically and names the container `model-serving-llm-scaler`. The microservice `depends_on` the serving being **healthy**, so on the first run Compose waits while the model downloads, loads, and profiles.
 
 ```bash
 export TAG=2026.3.0
@@ -106,16 +114,15 @@ source docker/set_env.sh
 If you already have an OpenAI-compatible serving running — a **warm local llm-scaler instance** (fast iteration on the same host) or a **remote** endpoint — point the microservice at it in [docker/set_env.sh](https://github.com/open-edge-platform/edge-ai-libraries/blob/main/microservices/multilevel-video-understanding/docker/set_env.sh) and start with `--light`:
 
 ```bash
-# in docker/set_env.sh (or your shell), set the endpoint(s), e.g. a remote host:
+# in docker/set_env.sh (or your shell), set the endpoint, e.g. a remote host:
 export VLM_BASE_URL=http://<serving-host>:41091/v1
-export LLM_BASE_URL=http://<serving-host>:41091/v1
 
 export TAG=2026.3.0
 source docker/set_env.sh
 ./setup_docker.sh --light
 ```
 
-`--light` health-checks the configured endpoint (`VLM_BASE_URL` / `LLM_BASE_URL`); if it is already serving a model, only `multilevel-video-understanding` is started (the serving is never touched). For a **local** endpoint that is not yet healthy, `--light` transparently falls back to the full end-to-end start; for a **remote** endpoint it starts the microservice anyway and lets it retry at runtime.
+`--light` always skips `model-serving` and recreates/restarts **every other configured service**, including `redis`, `multilevel-video-understanding`, and any enabled dedicated workers. It does not probe model-serving health, start model-serving, or fall back to a full-stack start. Existing model-serving containers remain untouched; you are responsible for making the configured `VLM_BASE_URL` / `LLM_BASE_URL` reachable. Named volumes and the host memory cache are preserved. Restarting the job backend and workers can interrupt active jobs, which use the service's normal recovery behavior.
 
 Check the status and logs:
 
@@ -143,12 +150,12 @@ INFO:     Application startup complete.
 INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
 ```
 
-(In Option 2 only the `multilevel-video-understanding` container is started.)
+(In Option 2 all configured containers except `model-serving` are recreated and started.)
 
 To stop everything: `./setup_docker.sh --down`.
 
 > [!NOTE]
-> `--light` is the equivalent of `docker compose up -d --no-deps multilevel-video-understanding` plus a readiness probe of the configured endpoint — use the raw command if you prefer to manage the serving entirely yourself.
+> For the default Compose services, `--light` is equivalent to `docker compose up -d --no-deps --force-recreate redis multilevel-video-understanding`. The script discovers the configured service list and excludes only `model-serving`, so enabled workers are included automatically. `--no-deps` prevents Compose from starting model-serving indirectly.
 
 ## Uninstallation
 
@@ -221,6 +228,34 @@ Response example:
 
 This API endpoint returns a video summary, job ID, and other details once the summarization is done.
 
+### Run a summarization as an async job
+
+For long videos, submit the same request to `/v1/summary/jobs` and follow the returned job:
+
+```bash
+curl -s http://localhost:8192/v1/summary/jobs -H "Content-Type: application/json" -d '{"video": "<video>"}'
+curl -s http://localhost:8192/v1/jobs/<job_id>            # status, progress, result
+curl -s http://localhost:8192/v1/jobs/<job_id>/events     # chunk captions so far
+```
+
+### Build the memory of a long video
+
+```bash
+curl -s http://localhost:8192/v1/memory -H "Content-Type: application/json" -d '{"video": "/app/videos/match.mp4"}'
+```
+
+The memory is built as a job and reused for the same video later. See the Memory APIs in the [API Reference](./api-reference.md). `examples/memory_construct_client.py` builds and manages memories; `examples/memory_mcqa_client.py` answers questions on them.
+
+To summarize or build memories for many videos, see [Batch Summarize Videos](./how-to-guides/batch-summarize-videos.md) and [Batch Build Video Memories](./how-to-guides/batch-build-memories.md).
+
+### Video memory dashboard
+
+Open `http://<host>:8192/dashboard/` to browse memories, follow jobs and pin, delete or download memories (`DASHBOARD_ENABLED=false` turns it off). To view memories built elsewhere, import them first:
+
+```bash
+python3 scripts/helpers/import_memories.py memories.zip --server http://localhost:8192
+```
+
 ## API Documentation
 
 When running the service, you can access the Swagger UI documentation at:
@@ -273,12 +308,19 @@ http://localhost:8192/docs
    ```
 
    > [!NOTE]
-   > Ensure `VLM_MODEL_NAME` / `LLM_MODEL_NAME` match the served model and `VLM_BASE_URL` / `LLM_BASE_URL` point at your on-device serving.
+   > Ensure `VLM_MODEL_NAME` matches the served model and `VLM_BASE_URL` points at your on-device serving (the `LLM_*` settings follow them unless set).
 
 6. Run the service:
 
    ```bash
    DEBUG=True poetry run uvicorn video_analyzer.main:app --host 0.0.0.0 --port ${SERVICE_PORT} --reload
+   ```
+
+   For async jobs, also run a Redis and point the service at it (the job worker runs inside the service by default):
+
+   ```bash
+   docker run -d --name mvu-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+   export REDIS_URL=redis://127.0.0.1:6379/0
    ```
 
 <!-- ## Troubleshooting -->

@@ -1,5 +1,22 @@
 # Release Notes: Multi-level Video Understanding
 
+## Version 2026.3
+
+**Release Date**: TBD
+
+**New**:
+
+- **Long-video memory** (`/v1/memory`): build a structured memory of a long video once and reuse it; import, export, pin and clean up memories.
+- **Memory query APIs**: index a question against a memory (evidence contract, graph operators); `examples/memory_mcqa_client.py` is a complete question-answering client.
+- **Async jobs** (`/v1/jobs`, `/v1/summary/jobs`): progress, live chunk captions (polling or Server-Sent Events), cancel and resume.
+- **Video memory dashboard** (`/dashboard/`).
+- **Video upload** (`/v1/videos`): upload videos to the service, kept or deleted after use.
+- Chunking parameters can be set per request.
+
+**Fixed**:
+
+- Chunks past the end of the decodable video, and one-frame chunks, no longer fail captioning.
+
 ## Version 2026.2
 
 **Release Date**: September 9, 2026

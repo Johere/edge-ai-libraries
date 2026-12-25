@@ -3,12 +3,45 @@
 
 import logging
 import asyncio
-from typing import List, Dict, Any, Optional
+import re
+from typing import List, Dict, Any, Optional, Tuple
+import httpx
 from openai import OpenAI, AsyncOpenAI
 
 from video_analyzer.core.settings import settings
 from video_analyzer.utils.logger import logger
 
+
+
+REJECTED_PREFIX = "Error: request rejected by the model server"
+CONTEXT_EXCEEDED = "the prompt is longer than the model context"
+ASSUMED_CONTEXT_LEN = 32768      # used when the context window is neither configured nor reported by the server
+_TOO_LONG = re.compile(r"context length|maximum context|too long|max_model_len|exceeds? the (max|context)", re.I)
+
+_context_len_cache: Dict[Tuple[str, str], Tuple[int, str]] = {}
+_served_ok: set = set()          # (base_url, model) found in the server's model list
+_no_tokenize: set = set()        # servers without a working /tokenize, not asked again
+
+
+def _rejected(e: Exception) -> bool:
+    """A 4xx answer (but timeout, conflict, rate limit) rejects the request itself: retrying cannot help."""
+    code = getattr(e, "status_code", None)
+    return isinstance(code, int) and 400 <= code < 500 and code not in (408, 409, 429)
+
+
+def _rejection(e: Exception) -> str:
+    """Error text of a rejected request: its status and the server's reason (never the request content)."""
+    body = getattr(e, "body", None)
+    reason = ""
+    if isinstance(body, dict):
+        reason = body.get("message") or (body.get("error") or {}).get("message") or ""
+    reason = str(reason or getattr(e, "message", "") or "")
+    reason = CONTEXT_EXCEEDED if _TOO_LONG.search(reason) else reason[:200]
+    return f"{REJECTED_PREFIX} (HTTP {e.status_code})" + (f": {reason}" if reason else "")
+
+
+class ModelNotServed(Exception):
+    """The model server lists its models, and the configured one is not among them."""
 
 class LLM:
     """
@@ -152,7 +185,11 @@ class LLM:
                 return content
 
             except Exception as e:
-                logger.warning("API call failed (attempt %s)", retry_count + 1)
+                # type and HTTP status only: the error body can echo the request (frames)
+                logger.warning("API call failed (attempt %s): %s %s", retry_count + 1,
+                               type(e).__name__, getattr(e, "status_code", ""))
+                if _rejected(e):
+                    return _rejection(e)
                 retry_count += 1
                 if retry_count >= self.max_retries:
                     error_msg = "Error: API call failed after configured retries."
@@ -200,8 +237,11 @@ class LLM:
                 logger.debug("Successfully received async response from remote LLM")
                 return content
 
-            except Exception:
-                logger.warning("Async API call failed (attempt %s)", retry_count + 1)
+            except Exception as e:
+                logger.warning("Async API call failed (attempt %s): %s %s", retry_count + 1,
+                               type(e).__name__, getattr(e, "status_code", ""))
+                if _rejected(e):
+                    return _rejection(e)
                 retry_count += 1
                 if retry_count >= self.max_retries:
                     error_msg = "Error: API call failed after configured retries."
@@ -209,6 +249,66 @@ class LLM:
                     return error_msg
                 # Wait before retrying
                 await asyncio.sleep(1)
+
+    def context_len(self) -> Tuple[int, str]:
+        """
+        Context window of the served model and where it came from: "env" (MODEL_SERVING_CONTEXT_LEN),
+        "server" (max_model_len of /v1/models, vLLM-style servers) or "assumed" (ASSUMED_CONTEXT_LEN).
+        """
+        if settings.MODEL_SERVING_CONTEXT_LEN > 0:
+            return settings.MODEL_SERVING_CONTEXT_LEN, "env"
+        key = (str(self.base_url), self.model_name)
+        if key not in _context_len_cache:
+            entry = (self._served_models() or {}).get(self.model_name)
+            if entry is not None and getattr(entry, "max_model_len", None):
+                _context_len_cache[key] = (int(entry.max_model_len), "server")
+            else:
+                # not cached: the server may tell next time
+                logger.warning(f"Model context window unknown, assuming {ASSUMED_CONTEXT_LEN} tokens "
+                               "(set MODEL_SERVING_CONTEXT_LEN to the served context length)")
+                return ASSUMED_CONTEXT_LEN, "assumed"
+        return _context_len_cache[key]
+
+    def _served_models(self) -> Optional[Dict[str, Any]]:
+        """Models of the server's /v1/models by id; raises ModelNotServed if the configured model is not
+        listed. None if the server cannot list its models."""
+        try:
+            models = {m.id: m for m in self.client.models.list(timeout=30).data}
+        except Exception as e:
+            logger.warning("Could not list the models of %s: %s", self.base_url, type(e).__name__)
+            return None
+        if self.model_name not in models:
+            raise ModelNotServed(f"Model '{self.model_name}' is not served at {self.base_url} "
+                                 f"(served: {', '.join(sorted(models)) or 'none'})")
+        _served_ok.add((str(self.base_url), self.model_name))
+        return models
+
+    def check_served(self) -> None:
+        """Raise ModelNotServed early if the server lists its models and the configured one is not there."""
+        if (str(self.base_url), self.model_name) not in _served_ok:
+            self._served_models()
+
+    async def count_tokens(self, text: str) -> int:
+        """Token count by the server's /tokenize (vLLM); a conservative estimate if not available."""
+        url = str(self.base_url).rstrip("/")
+        url = url[:-3] if url.endswith("/v1") else url
+        if url not in _no_tokenize:
+            try:
+                async with httpx.AsyncClient(timeout=30) as c:
+                    r = await c.post(f"{url}/tokenize", json={"model": self.model_name, "prompt": text})
+                    r.raise_for_status()
+                    return int(r.json()["count"])
+            except Exception as e:
+                logger.warning("Token counting by /tokenize unavailable (%s), using an estimate", type(e).__name__)
+                _no_tokenize.add(url)
+        # >= the real count for both English (~4 bytes/token) and CJK (3 bytes/char)
+        return len(text.encode("utf-8")) // 3 + 1
+
+    async def count_tokens_many(self, texts: List[str]) -> List[int]:
+        """Token counts of many texts with one count: the total, shared out by UTF-8 length."""
+        total = await self.count_tokens("\n".join(texts))
+        sizes = [len(t.encode("utf-8")) + 1 for t in texts]
+        return [-(-total * n // sum(sizes)) for n in sizes]
 
     @staticmethod
     def remove_think_in_response(response: str) -> str:
