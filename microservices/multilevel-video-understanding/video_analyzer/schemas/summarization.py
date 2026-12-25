@@ -102,9 +102,11 @@ class SummarizationRequest(BaseModel):
             "unknown task names are rejected by the prompt factory."
         )),
     ] = TASKNAME.SUMMARY.value
-    processor_kwargs: Annotated[Optional[Dict[str, Union[float, str, int, list[int]]]], 
+    processor_kwargs: Annotated[Optional[Dict[str, Union[bool, float, str, int, list[int]]]], 
                                 Field(description="Summarization processing parameters: "
-                                      "process_fps, chunking_method, levels, level_sizes, etc.")] = {}
+                                      "process_fps, chunking_method, levels, level_sizes, etc. "
+                                      "levels defaults to 'auto': chosen from the video, the chunk size "
+                                      "and the model context; level_sizes applies only to integer levels.")] = {}
 
 
 class SummarizationResponse(BaseModel):
@@ -120,6 +122,8 @@ class SummarizationResponse(BaseModel):
         "Token usage statistics (unified VLM+LLM). "
         "Includes prompt_tokens (text only), image_tokens, completion_tokens, and total_tokens."
     ))] = None
+    levels: Annotated[Optional[int], Field(description="Levels used for this summary")] = None
+    level_sizes: Annotated[Optional[List[int]], Field(description="Chunk group size of each level used for this summary")] = None
 
 
 class HealthResponse(BaseModel):

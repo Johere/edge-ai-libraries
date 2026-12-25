@@ -95,13 +95,16 @@ Request parameters for the summarization endpoint
   - **USE_ALL_T-1**: Incorporate time dependency between consecutive chunks for both VLM and LLM inference.
 - **processor_kwargs**: *Optional*. Summarization processing parameters. Currently supported items:
   - **process_fps**: Extract frames at process_fps for input video. Default as *1*.
-  - **levels**: Specify total levels for hierarchical summarization. Default as *3*.
-  - **level_sizes**: Specify chunk group size for each level, must match with `levels`. Default as *[1, 6, -1]*, -1 means using single group at the level.
+  - **levels**: Total levels for hierarchical summarization, or *"auto"* (default): after the chunks are captioned, each level groups as many summaries as fit in the model context, so the fewest model calls are used. A video that fits in one chunk takes a single VLM call. The context length is read from the model serving, or set with the `MODEL_SERVING_CONTEXT_LEN` environment variable.
+  - **level_sizes**: Chunk group size for each level, must match with an integer `levels`; ignored with *"auto"*. Default as *[1, 6, -1]*, -1 means using single group at the level.
   - **chunking_method**: video chunking algorithm, choices: ["pelt", "uniform"], Default as *"pelt"*. Call video-chunking-utils with specific method, pelt with scene-switch based video chunking; uniform with 15s duration for video chunking.
+  - **global_with_subtitles**: With `video_subtitles`, the global summary also reads the subtitles of the whole video (more accurate). Default as *true*. With `"auto"` levels, subtitles over 80% of the model context are rejected with `413`; set *false* to make the global summary from the chunk summaries only.
   - **chunk_duration**: uniform chunking only, seconds per chunk. Default from `UNIFORM_CHUNK_CONFIG` (15s).
   - **initial_pen**, **max_iteration**, **max_frame_size**, **sample_fps**, **min_avg_duration**, **max_avg_duration**, **min_chunk_duration**: pelt chunking only, same names and meaning as in `video_chunking.PeltChunking`. Defaults from `PELT_CHUNK_CONFIG`.
 
   Chunking parameters apply to this request only.
+
+If the client disconnects (for example, `curl` interrupted with Ctrl+C), `POST /v1/summary` stops the summarization. To keep it running without a client, use `POST /v1/summary/jobs`.
 
 **POST /v1/summary/jobs**
 
@@ -127,9 +130,13 @@ A response with the processing status and summary output.
     "image_tokens": 0,
     "completion_tokens": 0,
     "total_tokens": 0
-  }
+  },
+  "levels": 3,
+  "level_sizes": [1, 11, -1]
 }
 ```
+
+`levels` and `level_sizes` are the ones used for this summary; with `"auto"` they show the chosen structure.
 
 - Bad Request. Code: 400
 

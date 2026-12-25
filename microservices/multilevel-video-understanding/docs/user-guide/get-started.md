@@ -67,6 +67,7 @@ Microservice:
 - `VLM_BASE_URL` / `LLM_BASE_URL`: OpenAI-compatible endpoints (both default to the on-device serving).
 - `SERVICE_PORT`: microservice port (default `8192`).
 - `MAX_CONCURRENT_REQUESTS`: max concurrent inference requests (default `4`).
+- `MODEL_SERVING_CONTEXT_LEN`: context length of the served model, used to plan the summary levels and memory builds (default `0`: read from the model serving).
 - `VIDEO_SUMMARY_CACHE_HOST`: host directory for the runtime prompt-registry cache. Must exist as a user-owned directory before `docker compose up` (the script creates it for you).
 
 Async jobs and long-video memories use the bundled `redis` container:
@@ -244,6 +245,8 @@ curl -s http://localhost:8192/v1/memory -H "Content-Type: application/json" -d '
 ```
 
 The memory is built as a job and reused for the same video later. See the Memory APIs in the [API Reference](./api-reference.md). `examples/memory_construct_client.py` builds and manages memories; `examples/memory_mcqa_client.py` answers questions on them.
+
+To summarize or build memories for many videos, see [Batch Summarize Videos](./how-to-guides/batch-summarize-videos.md) and [Batch Build Video Memories](./how-to-guides/batch-build-memories.md).
 
 ### Video memory dashboard
 

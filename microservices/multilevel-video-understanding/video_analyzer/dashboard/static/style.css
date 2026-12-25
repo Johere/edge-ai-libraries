@@ -207,7 +207,7 @@ label.inline input:not([type=checkbox]) { width: 90px; padding: 6px 8px; font-si
 .job .actions { display: flex; gap: 5px; justify-content: flex-end; flex-wrap: wrap; }
 .job .actions button { font-size: 11px; padding: 5px 10px; }
 .job .actions button.on { border-color: var(--accent); color: var(--accent); }
-.job > .err { padding: 0 14px 10px; color: #ffb4a9; overflow-wrap: anywhere; }
+.job-head > .err { padding: 0 14px 10px; color: #ffb4a9; overflow-wrap: anywhere; }
 .job-detail { border-top: 1px solid var(--border); padding: 10px 14px 14px; background: #0e1724; border-radius: 0 0 8px 8px; }
 .dtabs { display: flex; gap: 4px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
 .dtab { font-size: 11px; padding: 4px 11px; text-transform: capitalize; border-color: transparent; background: transparent; color: var(--muted); }

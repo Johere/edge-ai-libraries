@@ -173,6 +173,7 @@ def main() -> None:
     job = follow(client, job_id, args.follow)
     print(f"\njob {job_id} {job['status']}")
     if job["status"] == "completed":
+        print(f"levels {job['result'].get('levels')}, level_sizes {job['result'].get('level_sizes')}")
         print(json.dumps(job["result"].get("usage"), indent=2))
     elif job.get("error"):
         print(f"error: {job['error']}")

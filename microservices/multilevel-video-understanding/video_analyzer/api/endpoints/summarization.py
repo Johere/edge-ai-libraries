@@ -1,9 +1,10 @@
 # Copyright (C) 2025 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import traceback
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from video_analyzer.schemas.summarization import (
     ErrorResponse,
@@ -22,6 +23,43 @@ from video_analyzer.utils.video_assets import AssetStore
 
 router = APIRouter()
 model_cfg = ModelConfig()
+
+CLIENT_CLOSED_REQUEST = 499       # nginx's code for a request the client gave up on; never received
+
+
+class ClientDisconnected(Exception):
+    pass
+
+
+async def _wait_disconnect(http_request: Request) -> None:
+    # the body was already read into the request model: the next ASGI message is the disconnect
+    while (await http_request.receive())["type"] != "http.disconnect":
+        pass
+
+
+class _DisconnectWatch:
+    """Cancels the work of a request when its client disconnects: nobody would receive the result.
+    Same pattern as vLLM's with_cancellation (request.is_disconnected does not work with middleware).
+    Cancelling the model calls closes their connections, so the model server stops them too."""
+
+    def __init__(self, http_request: Request):
+        self._listener = asyncio.ensure_future(_wait_disconnect(http_request))
+
+    async def run(self, awaitable):
+        task = asyncio.ensure_future(awaitable)
+        try:
+            await asyncio.wait({task, self._listener}, return_when=asyncio.FIRST_COMPLETED)
+            if task.done():
+                return task.result()
+            raise ClientDisconnected()
+        finally:
+            # also when this request itself is cancelled: never leave the work running on its own
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    def close(self) -> None:
+        self._listener.cancel()
 
 
 def _validate_request(request: SummarizationRequest) -> str:
@@ -83,6 +121,7 @@ def _validate_request(request: SummarizationRequest) -> str:
 )
 async def summarize_video(
     request: SummarizationRequest,
+    http_request: Request,
 ) -> SummarizationResponse:
     """
     Generate a summary text from a video file to describe its content.
@@ -95,8 +134,12 @@ async def summarize_video(
     
     Returns:
         A response with the processing status and summary output
+
+    The summarization stops if the client disconnects; use POST /summary/jobs to keep it running.
     """
     temp_video_path = None
+    summarizer = None
+    watch = _DisconnectWatch(http_request)
     try:
         # Parse request parameters
         video_subtitles = request.video_subtitles
@@ -107,15 +150,16 @@ async def summarize_video(
         video_path = _validate_request(request)
         if video_path != "none":
             # Normal video mode: download remote video file
-            temp_video_path = download_to_temp(video_path)
+            temp_video_path = await watch.run(asyncio.to_thread(download_to_temp, video_path))
             if temp_video_path:
                 video_path = temp_video_path
 
         processor_kwargs = request.processor_kwargs
         logger.debug("Validated summarization request parameters")
 
-        # Create a VideoSummarizer instance
-        summarizer = VideoSummarizer(
+        # Create a VideoSummarizer instance (opens and chunks the video: off the event loop)
+        summarizer = await watch.run(asyncio.to_thread(
+            VideoSummarizer,
             task=task,
             video_path=video_path,
             user_prompt=user_prompt,
@@ -128,15 +172,16 @@ async def summarize_video(
             vlm_api_key=model_cfg.VLM_API_KEY,
             llm_api_key=model_cfg.LLM_API_KEY,
             **(processor_kwargs),
-        )
+        ))
 
         # Perform summarization
-        job_id, response = await summarizer.summarize()
+        job_id, response = await watch.run(summarizer.summarize())
 
         try:
             summary = response['summary']
             video_duration = response['video_duration']
             usage = response.get('usage')  # Extract token usage
+            levels = {k: response.get(k) for k in ("levels", "level_sizes")}
         except Exception as e:
             raise RuntimeError(f"Failed to generate summary output: {str(e)}")
 
@@ -148,7 +193,8 @@ async def summarize_video(
                 job_id=job_id,
                 video_name=video_path,
                 video_duration=video_duration,
-                usage=usage
+                usage=usage,
+                **levels
             )
 
         AssetStore().release(video_path)               # an upload without persist is done with
@@ -159,8 +205,13 @@ async def summarize_video(
             job_id=job_id,
             video_name=video_path,
             video_duration=video_duration,
-            usage=usage
+            usage=usage,
+            **levels
         )
+    except ClientDisconnected:
+        logger.info("Client disconnected: summarization stopped" + (
+            f" after {summarizer.captions_done}/{len(summarizer.chunklist_dict[0])} chunk captions" if summarizer else ""))
+        return Response(status_code=CLIENT_CLOSED_REQUEST)
     except HTTPException as http_exc:
         raise http_exc
 
@@ -176,6 +227,7 @@ async def summarize_video(
             ).model_dump()
         )
     finally:
+        watch.close()
         if temp_video_path:
             import os
             try:

@@ -3,7 +3,8 @@
 
 import logging
 import asyncio
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
+import httpx
 from openai import OpenAI, AsyncOpenAI
 
 from video_analyzer.core.settings import settings
@@ -12,6 +13,10 @@ from video_analyzer.utils.logger import logger
 
 
 REJECTED_PREFIX = "Error: request rejected by the model server"
+ASSUMED_CONTEXT_LEN = 32768      # used when the context window is neither configured nor reported by the server
+
+_context_len_cache: Dict[Tuple[str, str], Tuple[int, str]] = {}
+_no_tokenize: set = set()        # servers without a working /tokenize, not asked again
 
 
 def _rejected(e: Exception) -> bool:
@@ -225,6 +230,52 @@ class LLM:
                     return error_msg
                 # Wait before retrying
                 await asyncio.sleep(1)
+
+    def context_len(self) -> Tuple[int, str]:
+        """
+        Context window of the served model and where it came from: "env" (MODEL_SERVING_CONTEXT_LEN),
+        "server" (max_model_len of /v1/models, vLLM-style servers) or "assumed" (ASSUMED_CONTEXT_LEN).
+        """
+        if settings.MODEL_SERVING_CONTEXT_LEN > 0:
+            return settings.MODEL_SERVING_CONTEXT_LEN, "env"
+        key = (str(self.base_url), self.model_name)
+        if key not in _context_len_cache:
+            found = None
+            try:
+                for m in self.client.models.list(timeout=30).data:
+                    if m.id == self.model_name and getattr(m, "max_model_len", None):
+                        found = int(m.max_model_len)
+            except Exception as e:
+                logger.warning("Could not list models of the serving: %s", type(e).__name__)
+            if found:
+                _context_len_cache[key] = (found, "server")
+            else:
+                logger.warning(f"Model context window unknown, assuming {ASSUMED_CONTEXT_LEN} tokens "
+                               "(set MODEL_SERVING_CONTEXT_LEN to the served context length)")
+                _context_len_cache[key] = (ASSUMED_CONTEXT_LEN, "assumed")
+        return _context_len_cache[key]
+
+    async def count_tokens(self, text: str) -> int:
+        """Token count by the server's /tokenize (vLLM); a conservative estimate if not available."""
+        url = str(self.base_url).rstrip("/")
+        url = url[:-3] if url.endswith("/v1") else url
+        if url not in _no_tokenize:
+            try:
+                async with httpx.AsyncClient(timeout=30) as c:
+                    r = await c.post(f"{url}/tokenize", json={"model": self.model_name, "prompt": text})
+                    r.raise_for_status()
+                    return int(r.json()["count"])
+            except Exception as e:
+                logger.warning("Token counting by /tokenize unavailable (%s), using an estimate", type(e).__name__)
+                _no_tokenize.add(url)
+        # >= the real count for both English (~4 bytes/token) and CJK (3 bytes/char)
+        return len(text.encode("utf-8")) // 3 + 1
+
+    async def count_tokens_many(self, texts: List[str]) -> List[int]:
+        """Token counts of many texts with one count: the total, shared out by UTF-8 length."""
+        total = await self.count_tokens("\n".join(texts))
+        sizes = [len(t.encode("utf-8")) + 1 for t in texts]
+        return [-(-total * n // sum(sizes)) for n in sizes]
 
     @staticmethod
     def remove_think_in_response(response: str) -> str:
