@@ -20,7 +20,7 @@ from video_analyzer.core.settings import settings
 from video_analyzer.prompts.prompt_builder import assign_global_prompt, assign_macro_prompt, assign_local_prompt, assign_t_minus_prompt
 from video_analyzer.schemas.summarization import SUMMARIZATION_METHOD_TYPE
 from video_analyzer.model_serving import LLM, VLM
-from video_analyzer.model_serving.openai_llm import REJECTED_PREFIX
+from video_analyzer.model_serving.openai_llm import CONTEXT_EXCEEDED, REJECTED_PREFIX, ModelNotServed
 from video_analyzer.utils.summarization_utils import remove_brackets, uniform_sample, warn_unused_kwargs, redact_base64
 from video_analyzer.utils.logger import logger
 from video_analyzer.utils.file_utils import robust_video_reader
@@ -318,9 +318,19 @@ class VideoSummarizer:
             base_url=vlm_base_url,
             remove_thinking=settings.VLM_REMOVE_THINKING
         )
-        if self.auto_levels:
-            self.context_len, source = self.llm.context_len()
-            logger.info(f"Auto levels: model context {self.context_len} tokens ({source})")
+        try:
+            # a wrong model name fails here, before any work, with the names the server does serve
+            self.llm.check_served()
+            if not self.caption_only:
+                self.vlm.check_served()
+            if self.auto_levels:
+                self.context_len, source = self.llm.context_len()
+                logger.info(f"Auto levels: model context {self.context_len} tokens ({source})")
+        except ModelNotServed as e:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=ErrorResponse(error_message="Model not available", details=str(e)).model_dump()
+            )
 
         # Create chunks from the video
         self.chunking()
@@ -577,6 +587,7 @@ class VideoSummarizer:
             # Process micro chunks (level 0)
             logger.debug("Processing level 0 (micro chunks)")
             await self.caption_micro_chunks()
+            self._raise_if_rejected(self.chunklist_dict[0], "chunk caption")
 
             if self.auto_levels:
                 # Macro levels and the global summary, planned from the captions
@@ -589,6 +600,7 @@ class VideoSummarizer:
                 for level in range(1, self.rootLevel):
                     logger.debug(f"Processing level {level} (macro chunks)")
                     await self._summarize_level(level)
+                    self._raise_if_rejected(self.chunklist_dict[level], f"level-{level} summary")
                 if self.rootLevel > 1:
                     await self._emit("stage_finished", {"stage": "macro"})
 
@@ -681,6 +693,22 @@ class VideoSummarizer:
                 ).model_dump()
             )
 
+    @staticmethod
+    def _too_long(desc: str) -> bool:
+        return desc.startswith(REJECTED_PREFIX) and CONTEXT_EXCEEDED in desc
+
+    @staticmethod
+    def _raise_if_rejected(chunks: List[ChunkMeta], what: str) -> None:
+        """A request the model server rejected (4xx: wrong parameters, prompt too long...) fails the
+        summary with the server's reason, instead of summarizing the error text further up."""
+        for chunk in chunks:
+            if chunk.desc.startswith(REJECTED_PREFIX):
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=ErrorResponse(error_message="Summarization failed",
+                                         details=f"{what} {chunk.id}: {chunk.desc}").model_dump()
+                )
+
     async def _summarize_level(self, level: int) -> None:
         """Summarize the macro chunks of one level."""
         chunk_list = self.chunklist_dict[level]
@@ -760,11 +788,11 @@ class VideoSummarizer:
                 await self._emit("stage_started", {"stage": "global", "total": 1})
                 await self._summarize_macro(self.rootChunk)
                 await self._emit("stage_finished", {"stage": "global"})
-                if self.rootChunk.desc.startswith(REJECTED_PREFIX) and retries < AUTO_LEVELS_MAX_RETRIES:
+                if self._too_long(self.rootChunk.desc) and retries < AUTO_LEVELS_MAX_RETRIES:
                     retries += 1
                     budgets["global"] = min(budgets["global"], sum(costs)) * 3 // 4
                     budgets["macro"] = min(budgets["macro"], budgets["global"])
-                    logger.warning(f"Auto levels: global summary rejected by the model server, "
+                    logger.warning(f"Auto levels: global summary too long for the model, "
                                    f"retrying with budget {budgets['global']}")
                     self._drop_level(level + 1)
                     self._levels_without_subtitles.discard(level + 1)
@@ -798,16 +826,17 @@ class VideoSummarizer:
                                                "total": len(self.chunklist_dict[level + 1])})
             await self._summarize_level(level + 1)
             await self._emit("stage_finished", {"stage": "macro", "level": level + 1})
-            if (any(chunk.desc.startswith(REJECTED_PREFIX) for chunk in self.chunklist_dict[level + 1])
+            if (any(self._too_long(chunk.desc) for chunk in self.chunklist_dict[level + 1])
                     and retries < AUTO_LEVELS_MAX_RETRIES):
                 retries += 1
                 largest = max(sum(costs[i:i + group_size]) for i in range(0, len(costs), group_size))
                 budgets["macro"] = min(budgets["macro"], largest) * 3 // 4
-                logger.warning(f"Auto levels: macro summaries rejected by the model server, "
+                logger.warning(f"Auto levels: macro summaries too long for the model, "
                                f"retrying with budget {budgets['macro']}")
                 self._drop_level(level + 1)
                 self._levels_without_subtitles.discard(level + 1)
                 continue
+            self._raise_if_rejected(self.chunklist_dict[level + 1], f"level-{level + 1} summary")
             self.level_sizes = self.level_sizes[:level + 1] + [group_size]
             subtitle_costs = [sum(subtitle_costs[i:i + group_size]) for i in range(0, len(items), group_size)]
             level += 1
@@ -1069,6 +1098,16 @@ def _not_none(**kwargs: Any) -> Dict[str, Any]:
     return {k: v for k, v in kwargs.items() if v is not None}
 
 
+def model_settings() -> Dict[str, str]:
+    """Model endpoints from the environment. Each LLM_* setting defaults to its VLM_* one: a single
+    multimodal model usually serves both roles."""
+    vlm = {"MODEL_NAME": os.getenv("VLM_MODEL_NAME"),
+           "BASE_URL": os.getenv("VLM_BASE_URL") or "http://0.0.0.0:41091/v1",
+           "API_KEY": os.getenv("VLM_API_KEY") or "EMPTY"}
+    return {**{f"VLM_{k}": v for k, v in vlm.items()},
+            **{f"LLM_{k}": os.getenv(f"LLM_{k}") or v for k, v in vlm.items()}}
+
+
 class ModelConfig:
     """Model configuration class, ensures information is printed only once"""
     
@@ -1083,12 +1122,8 @@ class ModelConfig:
     
     def _initialize(self):
         """Initialize configuration"""
-        self.VLM_MODEL_NAME = os.getenv("VLM_MODEL_NAME")
-        self.LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME")
-        self.VLM_BASE_URL = os.getenv("VLM_BASE_URL", "http://0.0.0.0:41091/v1")
-        self.LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://0.0.0.0:41090/v1")
-        self.VLM_API_KEY = os.getenv("VLM_API_KEY", "EMPTY")
-        self.LLM_API_KEY = os.getenv("LLM_API_KEY", "EMPTY")
+        for key, value in model_settings().items():
+            setattr(self, key, value)
         
         self._print_info()
     

@@ -63,8 +63,9 @@ Model serving (llm-scaler):
 
 Microservice:
 
-- `VLM_MODEL_NAME` / `LLM_MODEL_NAME`: must match the served model name (both default to `LLM_MODEL`).
-- `VLM_BASE_URL` / `LLM_BASE_URL`: OpenAI-compatible endpoints (both default to the on-device serving).
+- `VLM_MODEL_NAME`: must match the served model name (default: `LLM_MODEL`).
+- `VLM_BASE_URL`: OpenAI-compatible endpoint (default: the on-device serving).
+- `LLM_MODEL_NAME` / `LLM_BASE_URL` / `LLM_API_KEY`: only to use a separate text model; each defaults to its `VLM_*` setting.
 - `SERVICE_PORT`: microservice port (default `8192`).
 - `MAX_CONCURRENT_REQUESTS`: max concurrent inference requests (default `4`).
 - `MODEL_SERVING_CONTEXT_LEN`: context length of the served model, used to plan the summary levels and memory builds (default `0`: read from the model serving).
@@ -113,9 +114,8 @@ source docker/set_env.sh
 If you already have an OpenAI-compatible serving running — a **warm local llm-scaler instance** (fast iteration on the same host) or a **remote** endpoint — point the microservice at it in [docker/set_env.sh](https://github.com/open-edge-platform/edge-ai-libraries/blob/main/microservices/multilevel-video-understanding/docker/set_env.sh) and start with `--light`:
 
 ```bash
-# in docker/set_env.sh (or your shell), set the endpoint(s), e.g. a remote host:
+# in docker/set_env.sh (or your shell), set the endpoint, e.g. a remote host:
 export VLM_BASE_URL=http://<serving-host>:41091/v1
-export LLM_BASE_URL=http://<serving-host>:41091/v1
 
 export TAG=2026.3.0
 source docker/set_env.sh
@@ -308,7 +308,7 @@ http://localhost:8192/docs
    ```
 
    > [!NOTE]
-   > Ensure `VLM_MODEL_NAME` / `LLM_MODEL_NAME` match the served model and `VLM_BASE_URL` / `LLM_BASE_URL` point at your on-device serving.
+   > Ensure `VLM_MODEL_NAME` matches the served model and `VLM_BASE_URL` points at your on-device serving (the `LLM_*` settings follow them unless set).
 
 6. Run the service:
 

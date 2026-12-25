@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from video_analyzer.core import summarizer as summarizer_module
 from video_analyzer.core.summarizer import VideoSummarizer, plan_group_size
 from video_analyzer.model_serving import openai_llm
-from video_analyzer.model_serving.openai_llm import ASSUMED_CONTEXT_LEN, LLM, REJECTED_PREFIX
+from video_analyzer.model_serving.openai_llm import ASSUMED_CONTEXT_LEN, CONTEXT_EXCEEDED, LLM, REJECTED_PREFIX
 
 
 class FakeLLM:
@@ -22,6 +22,9 @@ class FakeLLM:
     def context_len(self):
         return self.context, "env"
 
+    def check_served(self):
+        pass
+
     async def count_tokens(self, text):
         return len(text) // 4 + 1
 
@@ -31,7 +34,7 @@ class FakeLLM:
         self.prompts.append(prompt)
         if FakeLLM.reject_first and len(prompt) > FakeLLM.reject_above:
             FakeLLM.reject_first -= 1
-            return f"{REJECTED_PREFIX} (HTTP 400)"
+            return f"{REJECTED_PREFIX} (HTTP 400): {CONTEXT_EXCEEDED}"
         return "s" * 400
 
     def get_token_usage(self):

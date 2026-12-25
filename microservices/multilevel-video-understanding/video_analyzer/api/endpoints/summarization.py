@@ -148,6 +148,7 @@ async def summarize_video(
         task = request.task
 
         video_path = _validate_request(request)
+        video_name = video_path                        # as given: not the temporary download
         if video_path != "none":
             # Normal video mode: download remote video file
             temp_video_path = await watch.run(asyncio.to_thread(download_to_temp, video_path))
@@ -191,7 +192,7 @@ async def summarize_video(
                 summary=summary,
                 message="Summarization generated error ouputs.",
                 job_id=job_id,
-                video_name=video_path,
+                video_name=video_name,
                 video_duration=video_duration,
                 usage=usage,
                 **levels
@@ -203,7 +204,7 @@ async def summarize_video(
             summary=summary,
             message="Summarization completed successfully",
             job_id=job_id,
-            video_name=video_path,
+            video_name=video_name,
             video_duration=video_duration,
             usage=usage,
             **levels
